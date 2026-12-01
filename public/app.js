@@ -1061,32 +1061,54 @@ async function fetchHistory(range) {
 }
 
 let dashboardController = null;
+let historyController = null;
 
 async function loadDashboard() {
   dashboardController?.abort();
   const controller = new AbortController();
   dashboardController = controller;
   const needHistory = state.route === "/";
+  const requestedRange = state.range;
   const ovPromise = fetch("/api/overview", { signal: controller.signal });
-  const histPromise = needHistory
-    ? fetch(`/api/history?range=${encodeURIComponent(state.range)}&includeProbes=0`, { signal: controller.signal })
-    : Promise.resolve(null);
+  let histController = null;
+  let histPromise = Promise.resolve(null);
+  if (needHistory) {
+    historyController?.abort();
+    histController = new AbortController();
+    historyController = histController;
+    controller.signal.addEventListener("abort", () => histController.abort(), { once: true });
+    histPromise = fetch(`/api/history?range=${encodeURIComponent(requestedRange)}&includeProbes=0`, {
+      signal: histController.signal,
+    }).catch((err) => {
+      if (err?.name === "AbortError" && !controller.signal.aborted) return null;
+      throw err;
+    });
+  }
 
   const [ovRes, histRes] = await Promise.all([ovPromise, histPromise]);
   if (controller.signal.aborted) return;
   if (!ovRes.ok) {
     throw new Error(await readErrorMessage(ovRes, "Overview"));
   }
-  state.overview = await ovRes.json();
+  const overviewData = await ovRes.json();
+  if (controller.signal.aborted) return;
+  state.overview = overviewData;
   state.updatedAt = nowSec();
-  if (histRes) {
+  if (histRes && !histController?.signal.aborted && state.range === requestedRange) {
     if (!histRes.ok) {
       renderAll();
       throw new Error(await readErrorMessage(histRes, "History"));
     }
-    state.history = await histRes.json();
+    const historyData = await histRes.json();
+    if (controller.signal.aborted || histController?.signal.aborted || state.range !== requestedRange) {
+      renderAll();
+      return;
+    }
+    state.history = historyData;
   }
-  clearError();
+  if (!histController?.signal.aborted) {
+    clearError();
+  }
   renderAll();
 }
 
@@ -1143,7 +1165,6 @@ window.addEventListener("popstate", () => {
   }
 });
 
-let historyController = null;
 const rangeButtons = () => document.querySelectorAll("#history-range-group .seg-btn");
 for (const btn of rangeButtons()) {
   btn.addEventListener("click", async () => {
@@ -1159,9 +1180,12 @@ for (const btn of rangeButtons()) {
     const controller = new AbortController();
     historyController = controller;
     try {
-      const histRes = await fetch(`/api/history?range=${encodeURIComponent(state.range)}&includeProbes=0`, { signal: controller.signal });
+      const histRes = await fetch(`/api/history?range=${encodeURIComponent(nextRange)}&includeProbes=0`, { signal: controller.signal });
+      if (controller.signal.aborted || state.range !== nextRange) return;
       if (!histRes.ok) throw new Error(await readErrorMessage(histRes, "History"));
-      state.history = await histRes.json();
+      const historyData = await histRes.json();
+      if (controller.signal.aborted || state.range !== nextRange) return;
+      state.history = historyData;
       clearError();
       if (state.overview) {
         renderVps(state.overview, state.history);
