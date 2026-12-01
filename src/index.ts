@@ -20,12 +20,26 @@ function isSameOriginPost(request: Request, url: URL): boolean {
   return secFetchSite === "same-origin";
 }
 
-async function parseJsonBody(request: Request): Promise<{ ok: true; data: unknown } | { ok: false }> {
+const MAX_INGEST_BODY_BYTES = 65_536;
+
+async function parseJsonBody(
+  request: Request,
+): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > MAX_INGEST_BODY_BYTES) {
+      return { ok: false, status: 413, error: "Payload too large" };
+    }
+  }
   try {
-    const data = await request.json();
-    return { ok: true, data };
+    const raw = await request.text();
+    if (new TextEncoder().encode(raw).byteLength > MAX_INGEST_BODY_BYTES) {
+      return { ok: false, status: 413, error: "Payload too large" };
+    }
+    return { ok: true, data: JSON.parse(raw) as unknown };
   } catch {
-    return { ok: false };
+    return { ok: false, status: 400, error: "Invalid JSON body" };
   }
 }
 
@@ -45,7 +59,7 @@ export default {
         }
         const parsed = await parseJsonBody(request);
         if (!parsed.ok) {
-          return jsonResponse({ error: "Invalid JSON body" }, 400);
+          return jsonResponse({ error: parsed.error }, parsed.status);
         }
         const primaryNodeId = (env.PRIMARY_NODE_ID || "vps").trim() || "vps";
         const defaultNode = url.pathname.endsWith("/vps") ? primaryNodeId : "node";

@@ -85,12 +85,49 @@ describe("azure-probe probeLogic", () => {
         log: (...args: unknown[]) => logs.push(String(args[0] ?? "")),
         error: (...args: unknown[]) => errors.push(String(args[0] ?? "")),
       },
+      { retryDelaysMs: [0, 0] },
     );
 
     expect(res.allOk).toBe(true);
     expect(res.pushed).toBe(false);
     expect(res.summary).toContain("[eu-west]");
-    expect(errors.some((e) => e.includes("Ingest push failed: connect ETIMEDOUT"))).toBe(true);
+    expect(errors.some((e) => e.includes("Ingest push failed") && e.includes("connect ETIMEDOUT"))).toBe(true);
     expect(errors.join("\n")).not.toContain("secret-should-not-leak");
+  });
+
+  it("retries transient 503 ingest push responses and succeeds on retry", async () => {
+    let pushAttempts = 0;
+    const cancelMock = vi.fn(async () => {});
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("ops.example.com")) {
+          pushAttempts += 1;
+          return {
+            status: pushAttempts === 1 ? 503 : 202,
+            ok: pushAttempts > 1,
+            body: { cancel: cancelMock },
+          } as unknown as Response;
+        }
+        if (url.includes("/api/health")) {
+          return new Response(JSON.stringify({ status: "healthy", db_ok: true, service: "media-api" }), { status: 200 });
+        }
+        return { status: 200, ok: true, body: { cancel: cancelMock } } as unknown as Response;
+      }),
+    );
+
+    const res = await runProbeAndPush(
+      {
+        DASHBOARD_INGEST_URL: "https://ops.example.com/api/ingest/node",
+        DASHBOARD_INGEST_TOKEN: "test-token",
+      },
+      {},
+      { retryDelaysMs: [0, 0] },
+    );
+
+    expect(pushAttempts).toBe(2);
+    expect(res.pushed).toBe(true);
+    expect(res.status).toBe(202);
   });
 });

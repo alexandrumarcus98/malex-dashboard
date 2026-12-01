@@ -51,7 +51,7 @@ export async function handleIngest(
   defaultNodeId: string,
   nowSec: number,
 ): Promise<{ ok: true; nodeId: string; status: string } | { ok: false; error: string }> {
-  if (!rawBody || typeof rawBody !== "object") {
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
     return { ok: false, error: "Request body must be a JSON object" };
   }
   const body = rawBody as Partial<VpsIngestPayload>;
@@ -112,23 +112,24 @@ export async function handleIngest(
     )
     .run();
 
-  await syncIncidentState(db, {
-    source: `watchdog:${nodeId}`,
-    isHealthy: status === "OK",
-    severity: status === "FAIL" ? "critical" : "warn",
-    title: `${nodeId} watchdog reported ${status}`,
-    detail: summary ? summary.split("\n").slice(0, 4).join(" | ") : null,
-    nowSec,
-  });
-
-  await syncIncidentState(db, {
-    source: `${nodeId}:heartbeat`,
-    isHealthy: true,
-    severity: "warn",
-    title: `${nodeId} heartbeat restored`,
-    detail: null,
-    nowSec,
-  });
+  await Promise.all([
+    syncIncidentState(db, {
+      source: `watchdog:${nodeId}`,
+      isHealthy: status === "OK",
+      severity: status === "FAIL" ? "critical" : "warn",
+      title: `${nodeId} watchdog reported ${status}`,
+      detail: summary ? summary.split("\n").slice(0, 4).join(" | ") : null,
+      nowSec,
+    }),
+    syncIncidentState(db, {
+      source: `${nodeId}:heartbeat`,
+      isHealthy: true,
+      severity: "warn",
+      title: `${nodeId} heartbeat restored`,
+      detail: null,
+      nowSec,
+    }),
+  ]);
 
   await invalidateDashboardCaches(db);
   return { ok: true, nodeId, status };

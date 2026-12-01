@@ -67,8 +67,8 @@ async function probeOne(target: ProbeTarget, nowSec: number): Promise<ProbeResul
       try {
         const parsed = (await resp.json()) as unknown;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          ok = false;
           error = ok ? "Invalid JSON health response" : `HTTP ${resp.status} (invalid JSON)`;
+          ok = false;
         } else {
           const rec = parsed as Record<string, unknown>;
           const dbOk = typeof rec.db_ok === "boolean" ? rec.db_ok : null;
@@ -134,16 +134,18 @@ export async function runEdgeProbes(
     ),
   );
 
-  for (const r of results) {
-    await syncIncidentState(db, {
-      source: `probe:${r.target}`,
-      isHealthy: r.ok,
-      severity: "critical",
-      title: `${r.label} unreachable or unhealthy`,
-      detail: r.error,
-      nowSec,
-    });
-  }
+  await Promise.all(
+    results.map((r) =>
+      syncIncidentState(db, {
+        source: `probe:${r.target}`,
+        isHealthy: r.ok,
+        severity: "critical",
+        title: `${r.label} unreachable or unhealthy`,
+        detail: r.error,
+        nowSec,
+      }),
+    ),
+  );
 
   return results;
 }

@@ -117,6 +117,21 @@ function fmtRelIso(isoStr) {
   return fmtAgeMin(Math.max(0, (Date.now() - parsed) / 60000));
 }
 
+function fmtFutureIso(isoStr) {
+  if (!isoStr) return "—";
+  const parsed = Date.parse(isoStr);
+  if (!Number.isFinite(parsed)) return "unknown";
+  const deltaMin = (parsed - Date.now()) / 60000;
+  const fmtSpan = (min) => {
+    if (min < 1) return "<1m";
+    if (min < 60) return `${Math.round(min)}m`;
+    const h = min / 60;
+    if (h < 48) return `${h < 10 ? h.toFixed(1).replace(/\.0$/, "") : Math.round(h)}h`;
+    return `${Math.round(h / 24)}d`;
+  };
+  return deltaMin >= 0 ? `in ${fmtSpan(deltaMin)}` : `overdue ${fmtSpan(-deltaMin)}`;
+}
+
 function fmtDuration(sec) {
   if (!Number.isFinite(sec) || sec < 0) return "—";
   if (sec < 90) return `${Math.max(1, Math.round(sec / 60))}m`;
@@ -574,7 +589,7 @@ function renderTraffic(ov) {
   const max = Math.max(1, ...days.map((d) => d.requests || 0));
   const W = 700;
   const H = 96;
-  const slot = W / 7;
+  const slot = W / days.length;
   const bw = slot * 0.56;
 
   const bars = days
@@ -794,7 +809,7 @@ function renderBackupsPage(ov, container) {
           <td class="ep-name">${esc(c.name)}</td>
           <td>${stateLabel(tone(c.status), c.status)}</td>
           <td class="mono">${esc(fmtRelIso(c.lastPing))}</td>
-          <td class="mono">${esc(c.nextPing ? fmtRelIso(c.nextPing) : "—")}</td>
+          <td class="mono">${esc(fmtFutureIso(c.nextPing))}</td>
           <td class="num mono">${esc(c.nPings ?? 0)}</td>
         </tr>`).join("")
     : `<tr><td colspan="5" class="muted">No Healthchecks.io monitors configured.</td></tr>`;
@@ -1045,21 +1060,32 @@ async function fetchHistory(range) {
   return histRes.json();
 }
 
+let dashboardController = null;
+
 async function loadDashboard() {
-  const [ovRes, histRes] = await Promise.all([
-    fetch("/api/overview"),
-    fetch(`/api/history?range=${encodeURIComponent(state.range)}&includeProbes=0`),
-  ]);
+  dashboardController?.abort();
+  const controller = new AbortController();
+  dashboardController = controller;
+  const needHistory = state.route === "/";
+  const ovPromise = fetch("/api/overview", { signal: controller.signal });
+  const histPromise = needHistory
+    ? fetch(`/api/history?range=${encodeURIComponent(state.range)}&includeProbes=0`, { signal: controller.signal })
+    : Promise.resolve(null);
+
+  const [ovRes, histRes] = await Promise.all([ovPromise, histPromise]);
+  if (controller.signal.aborted) return;
   if (!ovRes.ok) {
     throw new Error(await readErrorMessage(ovRes, "Overview"));
   }
   state.overview = await ovRes.json();
   state.updatedAt = nowSec();
-  if (!histRes.ok) {
-    renderAll();
-    throw new Error(await readErrorMessage(histRes, "History"));
+  if (histRes) {
+    if (!histRes.ok) {
+      renderAll();
+      throw new Error(await readErrorMessage(histRes, "History"));
+    }
+    state.history = await histRes.json();
   }
-  state.history = await histRes.json();
   clearError();
   renderAll();
 }
@@ -1101,6 +1127,9 @@ for (const link of document.querySelectorAll("[data-route]")) {
       clearError();
       history.pushState({ route: next }, "", next);
       renderAll();
+      if (next === "/" && !state.history) {
+        refreshDashboard();
+      }
     }
   });
 }
@@ -1112,13 +1141,14 @@ window.addEventListener("popstate", () => {
 });
 
 let historyController = null;
-for (const btn of document.querySelectorAll(".seg-btn")) {
+const rangeButtons = () => document.querySelectorAll("#history-range-group .seg-btn");
+for (const btn of rangeButtons()) {
   btn.addEventListener("click", async () => {
     const nextRange = btn.dataset.range;
     if (!nextRange || nextRange === state.range) return;
     const prevRange = state.range;
     state.range = nextRange;
-    for (const b of document.querySelectorAll(".seg-btn")) {
+    for (const b of rangeButtons()) {
       b.classList.toggle("active", b === btn);
       b.setAttribute("aria-pressed", String(b === btn));
     }
@@ -1136,7 +1166,7 @@ for (const btn of document.querySelectorAll(".seg-btn")) {
     } catch (err) {
       if (err?.name === "AbortError") return;
       state.range = prevRange;
-      for (const b of document.querySelectorAll(".seg-btn")) {
+      for (const b of rangeButtons()) {
         b.classList.toggle("active", b.dataset.range === prevRange);
         b.setAttribute("aria-pressed", String(b.dataset.range === prevRange));
       }
@@ -1157,6 +1187,7 @@ let lastDashboardLoadAt = 0;
 function refreshDashboard() {
   lastDashboardLoadAt = Date.now();
   return loadDashboard().catch((err) => {
+    if (err?.name === "AbortError") return;
     showError(err instanceof Error ? err.message : "Refresh failed");
   });
 }
