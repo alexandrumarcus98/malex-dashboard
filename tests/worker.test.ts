@@ -2,7 +2,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getHistory, getOverview } from "../src/api";
 import { jsonResponse, timingSafeSecretEqual, verifyIngestAuth, verifyUserAccess } from "../src/auth";
-import { runScheduledTasks } from "../src/cron";
+import { runScheduledTasks, tryAcquireManualCronCooldown } from "../src/cron";
 import { readCache, syncCfAnalytics, writeCache } from "../src/external";
 import { syncIncidentState } from "../src/incidents";
 import worker from "../src/index";
@@ -289,7 +289,7 @@ function createMockDb() {
             return { success: true, meta: { changes: 1 } };
           }
           const prev = rows.cache_kv[idx];
-          if (updatedAt < prev.updated_at || updatedAt - prev.updated_at >= cooldownSec) {
+          if (updatedAt - prev.updated_at >= cooldownSec) {
             rows.cache_kv[idx] = { key: "cron_manual_cooldown", value_json: valueJson, updated_at: updatedAt };
             return { success: true, meta: { changes: 1 } };
           }
@@ -930,5 +930,52 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
     const cachedRow = rows.cache_kv.find((r) => r.key === "overview_snapshot");
     expect(cachedRow).toBeDefined();
     expect(cachedRow?.value_json).not.toContain("operator@example.com");
+  });
+
+  it("rejects blank CF_INGEST_ACCESS_AUD without falling back to CF_ACCESS_AUD, rejects delayed cooldown timestamps, and aborts oversized streams", async () => {
+    const { db } = createMockDb();
+    const env = makeEnv(db, {
+      LOCAL_DEV_BYPASS: "false",
+      CF_ACCESS_AUD: "user-aud",
+      CF_INGEST_ACCESS_AUD: "   ",
+      INGEST_BEARER_TOKEN: "test-ingest-token",
+    });
+
+    const ingestNoAud = await verifyIngestAuth(
+      new Request("https://ops.example.com/api/ingest/vps", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-ingest-token",
+          "cf-access-jwt-assertion": "dummy.jwt.token",
+        },
+      }),
+      env,
+    );
+    expect(ingestNoAud).toEqual({ ok: false, status: 500, reason: "Missing Access Service Token audience" });
+
+    expect(await tryAcquireManualCronCooldown(db, 1001, 60)).toEqual({ allowed: true });
+    expect(await tryAcquireManualCronCooldown(db, 1000, 60)).toEqual({ allowed: false, retryAfterSec: 60 });
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new TextEncoder().encode("x".repeat(40_000));
+        controller.enqueue(chunk);
+        controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const streamRes = await worker.fetch(
+      new Request("http://localhost/api/ingest/vps", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-ingest-token",
+          "Content-Type": "application/json",
+        },
+        body: stream,
+        duplex: "half",
+      } as RequestInit),
+      makeEnv(db, { INGEST_BEARER_TOKEN: "test-ingest-token" }),
+    );
+    expect(streamRes.status).toBe(413);
   });
 });

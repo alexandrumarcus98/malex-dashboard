@@ -1138,6 +1138,9 @@ window.addEventListener("popstate", () => {
   state.route = normalizeRoute(location.pathname);
   clearError();
   renderAll();
+  if (state.route === "/" && !state.history) {
+    refreshDashboard();
+  }
 });
 
 let historyController = null;
@@ -1195,6 +1198,7 @@ function refreshDashboard() {
 applyRouteVisibility();
 lastDashboardLoadAt = Date.now();
 loadDashboard().catch((err) => {
+  if (err?.name === "AbortError") return;
   showError(err instanceof Error ? err.message : "Failed to load dashboard");
 });
 

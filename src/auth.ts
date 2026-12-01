@@ -103,10 +103,7 @@ export async function verifyIngestAuth(
     return { ok: false, status: 500, reason: "Missing Cloudflare Access team domain" };
   }
 
-  const audience =
-    env.CF_INGEST_ACCESS_AUD && env.CF_INGEST_ACCESS_AUD.trim().length > 0
-      ? env.CF_INGEST_ACCESS_AUD.trim()
-      : env.CF_ACCESS_AUD?.trim();
+  const audience = env.CF_INGEST_ACCESS_AUD?.trim();
   if (!audience) {
     return { ok: false, status: 500, reason: "Missing Access Service Token audience" };
   }

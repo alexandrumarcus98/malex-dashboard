@@ -47,8 +47,7 @@ export async function tryAcquireManualCronCooldown(
        ON CONFLICT(key) DO UPDATE SET
          value_json = excluded.value_json,
          updated_at = excluded.updated_at
-       WHERE excluded.updated_at < cache_kv.updated_at
-          OR (excluded.updated_at - cache_kv.updated_at) >= ?`,
+       WHERE (excluded.updated_at - cache_kv.updated_at) >= ?`,
     )
     .bind(JSON.stringify({ ranAt: nowSec }), nowSec, cooldownSec)
     .run();
