@@ -21,8 +21,8 @@ export async function syncIncidentState(
   if (params.isHealthy) {
     if (existing) {
       await db
-        .prepare("UPDATE incidents SET status = 'resolved', resolved_at = ? WHERE id = ?")
-        .bind(params.nowSec, existing.id)
+        .prepare("UPDATE incidents SET status = 'resolved', resolved_at = ? WHERE source = ? AND status = 'open'")
+        .bind(params.nowSec, params.source)
         .run();
     }
     return;

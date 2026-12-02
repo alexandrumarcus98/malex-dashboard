@@ -1,8 +1,8 @@
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getHistory, getOverview } from "../src/api";
-import { jsonResponse, timingSafeSecretEqual, verifyIngestAuth } from "../src/auth";
-import { runScheduledTasks } from "../src/cron";
+import { jsonResponse, timingSafeSecretEqual, verifyIngestAuth, verifyUserAccess } from "../src/auth";
+import { runScheduledTasks, tryAcquireManualCronCooldown } from "../src/cron";
 import { readCache, syncCfAnalytics, writeCache } from "../src/external";
 import { syncIncidentState } from "../src/incidents";
 import worker from "../src/index";
@@ -254,11 +254,22 @@ function createMockDb() {
             resolved_at: null,
           });
         } else if (sql.startsWith("UPDATE incidents SET status = 'resolved'")) {
-          const id = bound[1] as number;
-          const found = rows.incidents.find((r) => r.id === id);
-          if (found) {
-            found.status = "resolved";
-            found.resolved_at = bound[0] as number;
+          const resolvedAt = bound[0] as number;
+          if (sql.includes("WHERE source = ?")) {
+            const source = bound[1] as string;
+            for (const row of rows.incidents) {
+              if (row.source === source && row.status === "open") {
+                row.status = "resolved";
+                row.resolved_at = resolvedAt;
+              }
+            }
+          } else {
+            const id = bound[1] as number;
+            const found = rows.incidents.find((r) => r.id === id);
+            if (found) {
+              found.status = "resolved";
+              found.resolved_at = resolvedAt;
+            }
           }
         } else if (sql.startsWith("UPDATE incidents SET severity = ?, title = ?, detail = ?")) {
           const id = bound[3] as number;
@@ -268,6 +279,21 @@ function createMockDb() {
             found.title = bound[1] as string;
             found.detail = bound[2] as string | null;
           }
+        } else if (sql.includes("VALUES ('cron_manual_cooldown', ?, ?)")) {
+          const valueJson = bound[0] as string;
+          const updatedAt = bound[1] as number;
+          const cooldownSec = bound[2] as number;
+          const idx = rows.cache_kv.findIndex((r) => r.key === "cron_manual_cooldown");
+          if (idx < 0) {
+            rows.cache_kv.push({ key: "cron_manual_cooldown", value_json: valueJson, updated_at: updatedAt });
+            return { success: true, meta: { changes: 1 } };
+          }
+          const prev = rows.cache_kv[idx];
+          if (updatedAt - prev.updated_at >= cooldownSec) {
+            rows.cache_kv[idx] = { key: "cron_manual_cooldown", value_json: valueJson, updated_at: updatedAt };
+            return { success: true, meta: { changes: 1 } };
+          }
+          return { success: true, meta: { changes: 0 } };
         } else if (sql.startsWith("INSERT INTO cache_kv")) {
           const key = bound[0] as string;
           const valueJson = bound[1] as string;
@@ -278,6 +304,9 @@ function createMockDb() {
           } else {
             rows.cache_kv.push({ key, value_json: valueJson, updated_at: updatedAt });
           }
+        } else if (sql.startsWith("DELETE FROM cache_kv")) {
+          const keys = new Set(bound.map(String));
+          rows.cache_kv = rows.cache_kv.filter((r) => !keys.has(r.key));
         } else if (sql.startsWith("DELETE FROM probe_samples")) {
           const cutoff = bound[0] as number;
           rows.probe_samples = rows.probe_samples.filter((r) => r.checked_at >= cutoff);
@@ -809,5 +838,144 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
     );
     expect(second.status).toBe(429);
     expect(second.headers.get("Retry-After")).toBeTruthy();
+  });
+
+  it("fails closed with 500 in verifyUserAccess when CF_ACCESS_AUD or team domain is unset", async () => {
+    const { db } = createMockDb();
+    const req = new Request("https://ops.example.com/api/overview", {
+      headers: { "cf-access-jwt-assertion": "dummy.jwt.token" },
+    });
+
+    const missingAud = await verifyUserAccess(req, makeEnv(db, { LOCAL_DEV_BYPASS: "false", CF_ACCESS_AUD: "" }));
+    expect(missingAud).toEqual({ ok: false, status: 500, reason: "Missing Cloudflare Access configuration" });
+
+    const missingDomain = await verifyUserAccess(
+      req,
+      makeEnv(db, { LOCAL_DEV_BYPASS: "false", CF_ACCESS_TEAM_DOMAIN: "   " }),
+    );
+    expect(missingDomain).toEqual({ ok: false, status: 500, reason: "Missing Cloudflare Access configuration" });
+  });
+
+  it("rejects oversized (>64KB) ingest payloads with 413 and JSON array payloads with 400", async () => {
+    const { db } = createMockDb();
+    const env = makeEnv(db, { INGEST_BEARER_TOKEN: "test-ingest-token" });
+
+    const oversized = await worker.fetch(
+      new Request("http://localhost/api/ingest/vps", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-ingest-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "OK", summary: "x".repeat(70_000) }),
+      }),
+      env,
+    );
+    expect(oversized.status).toBe(413);
+
+    const arrayPayload = await worker.fetch(
+      new Request("http://localhost/api/ingest/vps", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-ingest-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify([{ status: "OK" }]),
+      }),
+      env,
+    );
+    expect(arrayPayload.status).toBe(400);
+    expect(await arrayPayload.json()).toEqual({ error: "Request body must be a JSON object" });
+  });
+
+  it("resolves all duplicate open incidents for a source on recovery and omits userEmail from cache_kv", async () => {
+    const { db, rows } = createMockDb();
+    const env = makeEnv(db);
+
+    rows.incidents.push(
+      {
+        id: 1,
+        source: "probe:site-apex",
+        severity: "critical",
+        status: "open",
+        title: "down 1",
+        detail: null,
+        opened_at: 1000,
+        resolved_at: null,
+      },
+      {
+        id: 2,
+        source: "probe:site-apex",
+        severity: "critical",
+        status: "open",
+        title: "down 2",
+        detail: null,
+        opened_at: 1005,
+        resolved_at: null,
+      },
+    );
+
+    await syncIncidentState(db, {
+      source: "probe:site-apex",
+      isHealthy: true,
+      severity: "critical",
+      title: "recovered",
+      detail: null,
+      nowSec: 1100,
+    });
+    expect(rows.incidents.every((r) => r.status === "resolved" && r.resolved_at === 1100)).toBe(true);
+
+    const overview = await getOverview(env, "operator@example.com", 2000);
+    expect(overview.userEmail).toBe("operator@example.com");
+    const cachedRow = rows.cache_kv.find((r) => r.key === "overview_snapshot");
+    expect(cachedRow).toBeDefined();
+    expect(cachedRow?.value_json).not.toContain("operator@example.com");
+  });
+
+  it("rejects blank CF_INGEST_ACCESS_AUD without falling back to CF_ACCESS_AUD, rejects delayed cooldown timestamps, and aborts oversized streams", async () => {
+    const { db } = createMockDb();
+    const env = makeEnv(db, {
+      LOCAL_DEV_BYPASS: "false",
+      CF_ACCESS_AUD: "user-aud",
+      CF_INGEST_ACCESS_AUD: "   ",
+      INGEST_BEARER_TOKEN: "test-ingest-token",
+    });
+
+    const ingestNoAud = await verifyIngestAuth(
+      new Request("https://ops.example.com/api/ingest/vps", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-ingest-token",
+          "cf-access-jwt-assertion": "dummy.jwt.token",
+        },
+      }),
+      env,
+    );
+    expect(ingestNoAud).toEqual({ ok: false, status: 500, reason: "Missing Access Service Token audience" });
+
+    expect(await tryAcquireManualCronCooldown(db, 1001, 60)).toEqual({ allowed: true });
+    expect(await tryAcquireManualCronCooldown(db, 1000, 60)).toEqual({ allowed: false, retryAfterSec: 60 });
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new TextEncoder().encode("x".repeat(40_000));
+        controller.enqueue(chunk);
+        controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const streamRes = await worker.fetch(
+      new Request("http://localhost/api/ingest/vps", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-ingest-token",
+          "Content-Type": "application/json",
+        },
+        body: stream,
+        duplex: "half",
+      } as RequestInit),
+      makeEnv(db, { INGEST_BEARER_TOKEN: "test-ingest-token" }),
+    );
+    expect(streamRes.status).toBe(413);
   });
 });

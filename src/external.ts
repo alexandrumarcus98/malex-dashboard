@@ -80,7 +80,7 @@ export async function syncCfAnalytics(env: Env, nowSec: number, force = false): 
   }
   if (!force) {
     const existing = await readCache<CfDayPoint[]>(env.DB, "cf_analytics");
-    if (existing && nowSec - existing.updatedAt < 840) {
+    if (existing && nowSec >= existing.updatedAt && nowSec - existing.updatedAt < 840) {
       return;
     }
   }

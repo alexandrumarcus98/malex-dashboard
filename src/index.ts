@@ -20,12 +20,50 @@ function isSameOriginPost(request: Request, url: URL): boolean {
   return secFetchSite === "same-origin";
 }
 
-async function parseJsonBody(request: Request): Promise<{ ok: true; data: unknown } | { ok: false }> {
+const MAX_INGEST_BODY_BYTES = 65_536;
+
+async function readBodyUpTo(request: Request, limit: number): Promise<string | null> {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+async function parseJsonBody(
+  request: Request,
+): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > MAX_INGEST_BODY_BYTES) {
+      return { ok: false, status: 413, error: "Payload too large" };
+    }
+  }
   try {
-    const data = await request.json();
-    return { ok: true, data };
+    const raw = await readBodyUpTo(request, MAX_INGEST_BODY_BYTES);
+    if (raw === null) {
+      return { ok: false, status: 413, error: "Payload too large" };
+    }
+    return { ok: true, data: JSON.parse(raw) as unknown };
   } catch {
-    return { ok: false };
+    return { ok: false, status: 400, error: "Invalid JSON body" };
   }
 }
 
@@ -45,7 +83,7 @@ export default {
         }
         const parsed = await parseJsonBody(request);
         if (!parsed.ok) {
-          return jsonResponse({ error: "Invalid JSON body" }, 400);
+          return jsonResponse({ error: parsed.error }, parsed.status);
         }
         const primaryNodeId = (env.PRIMARY_NODE_ID || "vps").trim() || "vps";
         const defaultNode = url.pathname.endsWith("/vps") ? primaryNodeId : "node";

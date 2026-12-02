@@ -34,11 +34,17 @@ export async function verifyUserAccess(
     return { ok: false, status: 401, reason: "Missing Cloudflare Access assertion" };
   }
 
+  const teamDomain = env.CF_ACCESS_TEAM_DOMAIN?.trim();
+  const audience = env.CF_ACCESS_AUD?.trim();
+  if (!teamDomain || !audience) {
+    return { ok: false, status: 500, reason: "Missing Cloudflare Access configuration" };
+  }
+
   try {
-    const jwks = getJwks(env.CF_ACCESS_TEAM_DOMAIN);
+    const jwks = getJwks(teamDomain);
     const { payload } = await jwtVerify(jwt, jwks, {
-      issuer: `https://${env.CF_ACCESS_TEAM_DOMAIN}`,
-      audience: env.CF_ACCESS_AUD,
+      issuer: `https://${teamDomain}`,
+      audience,
     });
     const email = typeof payload.email === "string" ? payload.email : String(payload.sub ?? "authenticated");
     return { ok: true, email };
@@ -92,18 +98,20 @@ export async function verifyIngestAuth(
     return { ok: false, status: 401, reason: "Missing Access Service Token assertion" };
   }
 
-  const audience =
-    env.CF_INGEST_ACCESS_AUD && env.CF_INGEST_ACCESS_AUD.length > 0
-      ? env.CF_INGEST_ACCESS_AUD
-      : env.CF_ACCESS_AUD;
+  const teamDomain = env.CF_ACCESS_TEAM_DOMAIN?.trim();
+  if (!teamDomain) {
+    return { ok: false, status: 500, reason: "Missing Cloudflare Access team domain" };
+  }
+
+  const audience = env.CF_INGEST_ACCESS_AUD?.trim();
   if (!audience) {
     return { ok: false, status: 500, reason: "Missing Access Service Token audience" };
   }
 
   try {
-    const jwks = getJwks(env.CF_ACCESS_TEAM_DOMAIN);
+    const jwks = getJwks(teamDomain);
     await jwtVerify(jwt, jwks, {
-      issuer: `https://${env.CF_ACCESS_TEAM_DOMAIN}`,
+      issuer: `https://${teamDomain}`,
       audience,
     });
     return { ok: true };

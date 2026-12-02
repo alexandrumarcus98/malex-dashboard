@@ -10,6 +10,7 @@ import {
   type IncidentRow,
 } from "./types";
 
+const PROBE_STATS_CACHE_KEY = "probe_stats_7d";
 const PROBE_STATS_CACHE_TTL_SEC = 300;
 const OVERVIEW_CACHE_KEY = "overview_snapshot";
 const OVERVIEW_CACHE_TTL_SEC = 60;
@@ -76,7 +77,7 @@ function parseBackupLabels(rawJson?: string): BackupLabels {
 }
 
 export async function invalidateDashboardCaches(db: D1Database): Promise<void> {
-  await invalidateCaches(db, [OVERVIEW_CACHE_KEY, HISTORY_7D_CACHE_KEY]);
+  await invalidateCaches(db, [OVERVIEW_CACHE_KEY, HISTORY_7D_CACHE_KEY, PROBE_STATS_CACHE_KEY]);
 }
 
 interface ProbeStatsRow {
@@ -142,6 +143,7 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
 
   const primaryNodeId = (env.PRIMARY_NODE_ID || "vps").trim() || "vps";
   const probeTargets = getProbeTargets(env.PROBE_TARGETS_JSON);
+  const recentProbesLimit = Math.max(150, probeTargets.length * 40);
 
   const [vpsRowsRes, probeStatsCache, recentProbesRes, incidentsRes, hcCache, cfCache] = await Promise.all([
     env.DB.prepare(
@@ -165,15 +167,15 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
     )
       .bind(primaryNodeId)
       .all<VpsSnapshotRow>(),
-    readCache<ProbeStatsRow[]>(env.DB, "probe_stats_7d"),
+    readCache<ProbeStatsRow[]>(env.DB, PROBE_STATS_CACHE_KEY),
     env.DB.prepare(
       `SELECT target, ok, status_code, latency_ms, detail_json, error, checked_at
        FROM probe_samples
        WHERE checked_at >= ?
-       ORDER BY checked_at DESC
-       LIMIT 150`,
+       ORDER BY checked_at DESC, id DESC
+       LIMIT ?`,
     )
-      .bind(since24h)
+      .bind(since24h, recentProbesLimit)
       .all<ProbeRow>(),
     env.DB.prepare("SELECT * FROM incidents ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, opened_at DESC LIMIT 20").all<IncidentRow>(),
     readCache<HealthcheckItem[]>(env.DB, "healthchecks"),
@@ -181,7 +183,11 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
   ]);
 
   let probeStatsRows: ProbeStatsRow[];
-  if (probeStatsCache && nowSec - probeStatsCache.updatedAt < PROBE_STATS_CACHE_TTL_SEC) {
+  if (
+    probeStatsCache &&
+    nowSec >= probeStatsCache.updatedAt &&
+    nowSec - probeStatsCache.updatedAt < PROBE_STATS_CACHE_TTL_SEC
+  ) {
     probeStatsRows = probeStatsCache.value;
   } else {
     const probeStatsRes = await env.DB.prepare(
@@ -199,7 +205,7 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
       .bind(since24h, since24h, since24h, since7d)
       .all<ProbeStatsRow>();
     probeStatsRows = probeStatsRes.results;
-    await writeCache(env.DB, "probe_stats_7d", probeStatsRows, nowSec);
+    await writeCache(env.DB, PROBE_STATS_CACHE_KEY, probeStatsRows, nowSec);
   }
 
   const statsMap = new Map(probeStatsRows.map((s) => [s.target, s]));
@@ -272,9 +278,8 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
   const anyNodeStale = nodes.some((n) => n.stale);
   const overallStatus = openCritical ? "FAIL" : openWarn || anyNodeStale ? "WARN" : "OK";
 
-  const overviewPayload = {
+  const cachedPayload = {
     generatedAt: nowSec,
-    userEmail,
     overallStatus,
     config: {
       dashboardName: env.DASHBOARD_NAME?.trim() || "Edge Ops",
@@ -296,8 +301,8 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
     },
     incidents,
   };
-  await writeCache(env.DB, OVERVIEW_CACHE_KEY, overviewPayload, nowSec);
-  return overviewPayload;
+  await writeCache(env.DB, OVERVIEW_CACHE_KEY, cachedPayload, nowSec);
+  return { ...cachedPayload, userEmail };
 }
 
 /** Return time-series points for primary host telemetry and (optionally) probe latency over 24h or 7d. */
@@ -385,31 +390,38 @@ export async function getDbTables(
   limit = 50,
 ): Promise<{ tables: Array<{ name: string; count: number }>; selectedTable: string | null; rows: Array<Record<string, unknown>> }> {
   const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
-  const counts = await Promise.all(
+  const selectedTable = tableName && ALLOWED_DB_TABLES.has(tableName) ? tableName : null;
+
+  const countsPromise = Promise.all(
     [...ALLOWED_DB_TABLES].map(async (name) => {
       const row = await db.prepare(`SELECT COUNT(*) AS cnt FROM ${name}`).first<{ cnt: number }>();
       return { name, count: Number(row?.cnt ?? 0) };
     }),
   );
 
-  const selectedTable = tableName && ALLOWED_DB_TABLES.has(tableName) ? tableName : null;
-  let rows: Array<Record<string, unknown>> = [];
-  if (selectedTable) {
-    const orderBy = selectedTable === "cache_kv" ? "updated_at DESC" : "id DESC";
-    const res = await db.prepare(`SELECT * FROM ${selectedTable} ORDER BY ${orderBy} LIMIT ?`).bind(safeLimit).all<Record<string, unknown>>();
-    rows = (res.results ?? []).map((r) => {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(r)) {
-        if (typeof v === "string" && v.length > 240) {
-          out[k] = `${v.slice(0, 240)}… (${v.length} chars)`;
-        } else {
-          out[k] = v;
-        }
-      }
-      return out;
-    });
-  }
+  const rowsPromise = selectedTable
+    ? db
+        .prepare(
+          `SELECT * FROM ${selectedTable} ORDER BY ${selectedTable === "cache_kv" ? "updated_at DESC" : "id DESC"} LIMIT ?`,
+        )
+        .bind(safeLimit)
+        .all<Record<string, unknown>>()
+        .then((res) =>
+          (res.results ?? []).map((r) => {
+            const out: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(r)) {
+              if (typeof v === "string" && v.length > 240) {
+                out[k] = `${v.slice(0, 240)}… (${v.length} chars)`;
+              } else {
+                out[k] = v;
+              }
+            }
+            return out;
+          }),
+        )
+    : Promise.resolve([] as Array<Record<string, unknown>>);
 
+  const [counts, rows] = await Promise.all([countsPromise, rowsPromise]);
   return { tables: counts, selectedTable, rows };
 }
 

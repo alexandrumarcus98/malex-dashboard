@@ -85,7 +85,13 @@ async function checkTarget(target) {
   }
 }
 
-async function runProbeAndPush(env, logger) {
+const DEFAULT_PUSH_RETRY_DELAYS_MS = [500, 1500];
+
+function sleep(ms) {
+  return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+}
+
+async function runProbeAndPush(env, logger, options = {}) {
   const log = typeof logger?.log === "function" ? (...args) => logger.log(...args) : () => {};
   const logErr = typeof logger?.error === "function" ? (...args) => logger.error(...args) : log;
 
@@ -113,27 +119,46 @@ async function runProbeAndPush(env, logger) {
     headers["CF-Access-Client-Secret"] = env.DASHBOARD_CF_ACCESS_CLIENT_SECRET;
   }
 
-  try {
-    const resp = await fetch(ingestUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        node_id: nodeId,
-        status: allOk ? "OK" : "FAIL",
-        summary,
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-    await safeCancelBody(resp);
-    if (!resp.ok) {
-      logErr(`Ingest push returned HTTP ${resp.status}`);
-      return { summary, allOk, pushed: false, status: resp.status };
+  const retryDelays = Array.isArray(options.retryDelaysMs) ? options.retryDelaysMs : DEFAULT_PUSH_RETRY_DELAYS_MS;
+  const payload = JSON.stringify({
+    node_id: nodeId,
+    status: allOk ? "OK" : "FAIL",
+    summary,
+  });
+
+  let lastStatus;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    try {
+      const resp = await fetch(ingestUrl, {
+        method: "POST",
+        headers,
+        body: payload,
+        signal: AbortSignal.timeout(8000),
+      });
+      await safeCancelBody(resp);
+      lastStatus = resp.status;
+      if (resp.ok) {
+        return { summary, allOk, pushed: true, status: resp.status };
+      }
+      const retryable = resp.status === 429 || resp.status >= 500;
+      logErr(`Ingest push returned HTTP ${resp.status} (attempt ${attempt + 1}/${retryDelays.length + 1})`);
+      if (!retryable || attempt === retryDelays.length) {
+        return { summary, allOk, pushed: false, status: resp.status };
+      }
+    } catch (err) {
+      lastStatus = undefined;
+      logErr(
+        `Ingest push failed (attempt ${attempt + 1}/${retryDelays.length + 1}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      if (attempt === retryDelays.length) {
+        return { summary, allOk, pushed: false };
+      }
     }
-    return { summary, allOk, pushed: true, status: resp.status };
-  } catch (err) {
-    logErr(`Ingest push failed: ${err instanceof Error ? err.message : String(err)}`);
-    return { summary, allOk, pushed: false };
+    await sleep(retryDelays[attempt]);
   }
+  return lastStatus !== undefined ? { summary, allOk, pushed: false, status: lastStatus } : { summary, allOk, pushed: false };
 }
 
 module.exports = {

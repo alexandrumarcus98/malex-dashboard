@@ -23,5 +23,6 @@ export function checkTarget(target: ProbeTargetConfig): Promise<TargetCheckResul
 export function runProbeAndPush(
   env: Record<string, string | undefined>,
   logger?: { log?: (...args: unknown[]) => void; error?: (...args: unknown[]) => void },
+  options?: { retryDelaysMs?: number[] },
 ): Promise<ProbeRunResult>;
 
