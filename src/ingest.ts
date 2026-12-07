@@ -44,13 +44,47 @@ function sanitizePorts(input: unknown): PortState[] {
     .filter((p) => p.port > 0 && p.port <= 65535);
 }
 
+/** Parse allowed ingest node IDs from HEARTBEAT_NODES_JSON plus PRIMARY_NODE_ID when configured. */
+export function parseAllowedNodeIds(
+  heartbeatNodesJson: string | undefined,
+  primaryNodeId: string,
+): Set<string> | null {
+  const raw = heartbeatNodesJson?.trim();
+  if (!raw) {
+    return null;
+  }
+  const allowed = new Set<string>([primaryNodeId]);
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.nodeId === "string" && rec.nodeId.trim()) {
+          allowed.add(rec.nodeId.trim());
+        }
+      }
+    } else if (parsed && typeof parsed === "object") {
+      for (const k of Object.keys(parsed as Record<string, unknown>)) {
+        if (k.trim()) {
+          allowed.add(k.trim());
+        }
+      }
+    }
+  } catch {
+    console.warn("ingest_config_error code=INVALID_HEARTBEAT_NODES_JSON");
+  }
+  return allowed;
+}
+
 /** Validate and persist a VPS/node watchdog snapshot into D1, returning normalized record info. */
 export async function handleIngest(
   db: D1Database,
   rawBody: unknown,
   defaultNodeId: string,
   nowSec: number,
-): Promise<{ ok: true; nodeId: string; status: string } | { ok: false; error: string }> {
+  allowedNodeIds?: Set<string> | null,
+): Promise<{ ok: true; nodeId: string; status: string } | { ok: false; status?: number; error: string }> {
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
     return { ok: false, error: "Request body must be a JSON object" };
   }
@@ -58,9 +92,16 @@ export async function handleIngest(
   let nodeId = defaultNodeId;
   if (body.node_id !== undefined && body.node_id !== null) {
     if (typeof body.node_id !== "string" || !/^[a-zA-Z0-9_-]{1,32}$/.test(body.node_id)) {
-      return { ok: false, error: "Invalid node_id; expected 1-32 alphanumeric, underscore, or hyphen characters" };
+      return {
+        ok: false,
+        error: "Invalid node_id; expected 1-32 alphanumeric, underscore, or hyphen characters",
+      };
     }
     nodeId = body.node_id;
+  }
+  if (allowedNodeIds && !allowedNodeIds.has(nodeId)) {
+    console.warn(`ingest_denied code=UNKNOWN_NODE_ID node_id=${nodeId}`);
+    return { ok: false, status: 403, error: "Forbidden" };
   }
   const status = body.status === "OK" || body.status === "WARN" || body.status === "FAIL" ? body.status : null;
   if (!status) {

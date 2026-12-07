@@ -5,6 +5,87 @@ import { getProbeTargets, runEdgeProbes } from "./probes";
 import { MANUAL_CRON_COOLDOWN_SEC, NODE_STALE_SEC, type Env } from "./types";
 
 const STALE_MINUTES = Math.round(NODE_STALE_SEC / 60);
+const TOKEN_EXPIRY_WARN_SEC = 14 * 86400;
+const TOKEN_EXPIRY_SOURCE_PREFIX = "token-expiry:";
+
+function parseTokenExpiries(rawJson?: string): Array<{ name: string; dateStr: string; expirySec: number }> {
+  const trimmed = rawJson?.trim();
+  if (!trimmed) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return [];
+    }
+    const entries: Array<{ name: string; dateStr: string; expirySec: number }> = [];
+    for (const [rawName, rawDate] of Object.entries(parsed as Record<string, unknown>)) {
+      const name = rawName.trim();
+      const dateStr = typeof rawDate === "string" ? rawDate.trim() : "";
+      if (!name || !dateStr) continue;
+      const ms = Date.parse(dateStr);
+      if (Number.isNaN(ms)) {
+        console.warn(JSON.stringify({ event: "config_invalid", source: `token-expiry:${name}`, status: 0, ms: 0 }));
+        continue;
+      }
+      entries.push({ name, dateStr, expirySec: Math.floor(ms / 1000) });
+    }
+    return entries;
+  } catch {
+    console.warn(JSON.stringify({ event: "config_invalid", source: "SERVICE_TOKEN_EXPIRIES_JSON", status: 0, ms: 0 }));
+    return [];
+  }
+}
+
+async function syncTokenExpiryWatch(db: D1Database, rawJson: string | undefined, nowSec: number): Promise<void> {
+  const entries = parseTokenExpiries(rawJson);
+  const activeSources = new Set(entries.map((e) => `${TOKEN_EXPIRY_SOURCE_PREFIX}${e.name}`));
+
+  const openRows = await db
+    .prepare("SELECT source FROM incidents WHERE source LIKE 'token-expiry:%' AND status = 'open'")
+    .all<{ source: string }>();
+
+  const tasks: Promise<void>[] = [];
+
+  for (const entry of entries) {
+    const source = `${TOKEN_EXPIRY_SOURCE_PREFIX}${entry.name}`;
+    const remainingSec = entry.expirySec - nowSec;
+    const expiringSoon = remainingSec <= TOKEN_EXPIRY_WARN_SEC;
+    const daysLeft = Math.ceil(remainingSec / 86400);
+    const title =
+      remainingSec <= 0
+        ? `Service token "${entry.name}" expired (${entry.dateStr})`
+        : `Service token "${entry.name}" expires in ${daysLeft}d (${entry.dateStr})`;
+
+    tasks.push(
+      syncIncidentState(db, {
+        source,
+        isHealthy: !expiringSoon,
+        severity: "warn",
+        title,
+        detail: `Expires on ${entry.dateStr}`,
+        nowSec,
+      }),
+    );
+  }
+
+  for (const row of openRows.results ?? []) {
+    if (!activeSources.has(row.source)) {
+      tasks.push(
+        syncIncidentState(db, {
+          source: row.source,
+          isHealthy: true,
+          severity: "warn",
+          title: "Service token expiry watch cleared",
+          detail: null,
+          nowSec,
+        }),
+      );
+    }
+  }
+
+  await Promise.all(tasks);
+}
 
 function parseHeartbeatLabels(rawJson?: string): Map<string, string> {
   const labels = new Map<string, string>();
@@ -66,42 +147,58 @@ export async function tryAcquireManualCronCooldown(
 
 /** Execute all periodic edge checks, external syncs, stale-heartbeat detection, and retention cleanup. */
 export async function runScheduledTasks(env: Env, nowSec: number, forceAnalytics = false): Promise<void> {
-  const targets = getProbeTargets(env.PROBE_TARGETS_JSON);
-  await Promise.all([
-    runEdgeProbes(env.DB, nowSec, targets),
-    syncHealthchecks(env, nowSec),
-    syncCfAnalytics(env, nowSec, forceAnalytics),
-  ]);
+  const started = Date.now();
+  try {
+    const targets = getProbeTargets(env.PROBE_TARGETS_JSON);
+    await Promise.all([
+      runEdgeProbes(env.DB, nowSec, targets),
+      syncHealthchecks(env, nowSec),
+      syncCfAnalytics(env, nowSec, forceAnalytics),
+    ]);
 
-  const labelMap = parseHeartbeatLabels(env.HEARTBEAT_NODES_JSON);
-  const latestNodes = await env.DB
-    .prepare("SELECT node_id, MAX(created_at) AS created_at FROM vps_snapshots GROUP BY node_id")
-    .all<{ node_id: string; created_at: number }>();
+    const labelMap = parseHeartbeatLabels(env.HEARTBEAT_NODES_JSON);
+    const latestNodes = await env.DB
+      .prepare("SELECT node_id, MAX(created_at) AS created_at FROM vps_snapshots GROUP BY node_id")
+      .all<{ node_id: string; created_at: number }>();
 
-  await syncIncidentStates(
-    env.DB,
-    (latestNodes.results ?? []).map((row) => {
-      const stale = nowSec - row.created_at > NODE_STALE_SEC;
-      const label = labelMap.get(row.node_id) ?? row.node_id;
-      return {
-        source: `${row.node_id}:heartbeat`,
-        kind: "heartbeat" as const,
-        isHealthy: !stale,
-        severity: "warn" as const,
-        title: `${label} heartbeat delayed (>${STALE_MINUTES}m)`,
-        detail: `Last ingest at ${new Date(row.created_at * 1000).toISOString()}`,
-      };
-    }),
-    nowSec,
-  );
+    await syncIncidentStates(
+      env.DB,
+      (latestNodes.results ?? []).map((row) => {
+        const stale = nowSec - row.created_at > NODE_STALE_SEC;
+        const label = labelMap.get(row.node_id) ?? row.node_id;
+        return {
+          source: `${row.node_id}:heartbeat`,
+          kind: "heartbeat" as const,
+          isHealthy: !stale,
+          severity: "warn" as const,
+          title: `${label} heartbeat delayed (>${STALE_MINUTES}m)`,
+          detail: `Last ingest at ${new Date(row.created_at * 1000).toISOString()}`,
+        };
+      }),
+      nowSec,
+    );
 
-  // Prune raw samples older than 30 days and resolved incidents older than 90 days.
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM probe_samples WHERE checked_at < ?").bind(nowSec - 30 * 86400),
-    env.DB.prepare("DELETE FROM vps_snapshots WHERE created_at < ?").bind(nowSec - 30 * 86400),
-    env.DB.prepare("DELETE FROM incidents WHERE status = 'resolved' AND resolved_at < ?").bind(nowSec - 90 * 86400),
-  ]);
+    await syncTokenExpiryWatch(env.DB, env.SERVICE_TOKEN_EXPIRIES_JSON, nowSec);
 
-  await invalidateDashboardCaches(env.DB);
+    // Prune raw samples older than 30 days and resolved incidents older than 90 days.
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM probe_samples WHERE checked_at < ?").bind(nowSec - 30 * 86400),
+      env.DB.prepare("DELETE FROM vps_snapshots WHERE created_at < ?").bind(nowSec - 30 * 86400),
+      env.DB.prepare("DELETE FROM incidents WHERE status = 'resolved' AND resolved_at < ?").bind(nowSec - 90 * 86400),
+    ]);
+
+    await invalidateDashboardCaches(env.DB);
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "cron_failed",
+        source: "cron",
+        status: 500,
+        ms: Date.now() - started,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    throw err;
+  }
 }
 

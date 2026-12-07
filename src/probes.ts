@@ -134,6 +134,19 @@ export async function runEdgeProbes(
     ),
   );
 
+  for (const r of results) {
+    if (!r.ok) {
+      console.warn(
+        JSON.stringify({
+          event: "probe_failed",
+          source: `probe:${r.target}`,
+          status: r.statusCode,
+          ms: r.latencyMs,
+        }),
+      );
+    }
+  }
+
   await syncIncidentStates(
     db,
     results.map((r) => ({

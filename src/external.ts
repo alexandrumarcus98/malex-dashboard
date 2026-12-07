@@ -36,13 +36,16 @@ export async function syncHealthchecks(env: Env, nowSec: number): Promise<void> 
   if (!env.HEALTHCHECKS_API_KEY) {
     return;
   }
+  const started = Date.now();
   try {
     const resp = await fetch("https://healthchecks.io/api/v3/checks/", {
       headers: { "X-Api-Key": env.HEALTHCHECKS_API_KEY },
       signal: AbortSignal.timeout(8000),
     });
     if (!resp.ok) {
-      console.warn(`syncHealthchecks HTTP ${resp.status}`);
+      console.warn(
+        JSON.stringify({ event: "sync_failed", source: "healthchecks", status: resp.status, ms: Date.now() - started }),
+      );
       await resp.body?.cancel();
       return;
     }
@@ -69,7 +72,15 @@ export async function syncHealthchecks(env: Env, nowSec: number): Promise<void> 
     });
   } catch (err) {
     // Non-fatal: keep last cached Healthchecks snapshot on transient fetch issues.
-    console.error("syncHealthchecks failed:", err instanceof Error ? err.message : String(err));
+    console.error(
+      JSON.stringify({
+        event: "sync_error",
+        source: "healthchecks",
+        status: 0,
+        ms: Date.now() - started,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
   }
 }
 
@@ -101,6 +112,7 @@ export async function syncCfAnalytics(env: Env, nowSec: number, force = false): 
     }
   }`;
 
+  const started = Date.now();
   try {
     const resp = await fetch("https://api.cloudflare.com/client/v4/graphql", {
       method: "POST",
@@ -115,7 +127,9 @@ export async function syncCfAnalytics(env: Env, nowSec: number, force = false): 
       signal: AbortSignal.timeout(8000),
     });
     if (!resp.ok) {
-      console.warn(`syncCfAnalytics HTTP ${resp.status}`);
+      console.warn(
+        JSON.stringify({ event: "sync_failed", source: "cf_analytics", status: resp.status, ms: Date.now() - started }),
+      );
       await resp.body?.cancel();
       return;
     }
@@ -134,12 +148,28 @@ export async function syncCfAnalytics(env: Env, nowSec: number, force = false): 
     };
     if (payload.errors?.length || !payload.data) {
       const msg = payload.errors?.map((e) => e.message ?? "GraphQL error").join("; ") || "missing data";
-      console.warn(`syncCfAnalytics GraphQL error: ${msg}`);
+      console.warn(
+        JSON.stringify({
+          event: "sync_failed",
+          source: "cf_analytics",
+          status: resp.status,
+          ms: Date.now() - started,
+          error: msg,
+        }),
+      );
       return;
     }
     const groups = payload.data.viewer?.zones?.[0]?.httpRequests1dGroups;
     if (!Array.isArray(groups)) {
-      console.warn("syncCfAnalytics missing httpRequests1dGroups");
+      console.warn(
+        JSON.stringify({
+          event: "sync_failed",
+          source: "cf_analytics",
+          status: resp.status,
+          ms: Date.now() - started,
+          error: "missing httpRequests1dGroups",
+        }),
+      );
       return;
     }
     const points: CfDayPoint[] = groups.map((g) => ({
@@ -153,7 +183,15 @@ export async function syncCfAnalytics(env: Env, nowSec: number, force = false): 
     await writeCache(env.DB, "cf_analytics", points, nowSec);
   } catch (err) {
     // Non-fatal: keep last cached analytics points.
-    console.error("syncCfAnalytics failed:", err instanceof Error ? err.message : String(err));
+    console.error(
+      JSON.stringify({
+        event: "sync_error",
+        source: "cf_analytics",
+        status: 0,
+        ms: Date.now() - started,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
   }
 }
 

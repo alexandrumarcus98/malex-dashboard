@@ -2,6 +2,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { Env } from "./types";
 
 const jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
+let warnedUnsetAllowedEmails = false;
 
 function getJwks(teamDomain: string): ReturnType<typeof createRemoteJWKSet> {
   let cached = jwksCache.get(teamDomain);
@@ -20,24 +21,45 @@ function isLocalhostBypass(request: Request, env: Env): boolean {
   return host === "localhost" || host === "127.0.0.1";
 }
 
+function parseAllowedEmails(raw?: string): Set<string> | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const emails = trimmed
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return emails.length > 0 ? new Set(emails) : null;
+}
+
+function authFailure(status: 403 | 500, code: string): { ok: false; status: 403 | 500; error: string } {
+  console.warn(`auth_denied code=${code}`);
+  return {
+    ok: false,
+    status,
+    error: status === 500 ? "Unavailable" : "Forbidden",
+  };
+}
+
 /** Verify an incoming request holds a valid Cloudflare Access user JWT. */
 export async function verifyUserAccess(
   request: Request,
   env: Env,
-): Promise<{ ok: true; email: string } | { ok: false; status: number; reason: string }> {
+): Promise<{ ok: true; email: string } | { ok: false; status: 403 | 500; error: string }> {
   if (isLocalhostBypass(request, env)) {
     return { ok: true, email: "local-dev@localhost" };
   }
 
   const jwt = request.headers.get("cf-access-jwt-assertion");
   if (!jwt) {
-    return { ok: false, status: 401, reason: "Missing Cloudflare Access assertion" };
+    return authFailure(403, "USER_MISSING_JWT");
   }
 
   const teamDomain = env.CF_ACCESS_TEAM_DOMAIN?.trim();
   const audience = env.CF_ACCESS_AUD?.trim();
   if (!teamDomain || !audience) {
-    return { ok: false, status: 500, reason: "Missing Cloudflare Access configuration" };
+    return authFailure(500, "USER_MISSING_CONFIG");
   }
 
   try {
@@ -46,10 +68,21 @@ export async function verifyUserAccess(
       issuer: `https://${teamDomain}`,
       audience,
     });
-    const email = typeof payload.email === "string" ? payload.email : String(payload.sub ?? "authenticated");
+    const rawEmail = typeof payload.email === "string" ? payload.email.trim() : "";
+    const allowedEmails = parseAllowedEmails(env.ALLOWED_EMAILS);
+    if (allowedEmails) {
+      if (!rawEmail || !allowedEmails.has(rawEmail.toLowerCase())) {
+        return authFailure(403, "USER_EMAIL_NOT_ALLOWED");
+      }
+    } else if (!warnedUnsetAllowedEmails) {
+      warnedUnsetAllowedEmails = true;
+      console.warn("auth_warning code=ALLOWED_EMAILS_UNSET");
+    }
+
+    const email = rawEmail || String(payload.sub ?? "authenticated");
     return { ok: true, email };
   } catch {
-    return { ok: false, status: 403, reason: "Invalid Cloudflare Access token" };
+    return authFailure(403, "USER_INVALID_JWT");
   }
 }
 
@@ -76,17 +109,17 @@ export async function timingSafeSecretEqual(provided: string, expected: string):
 export async function verifyIngestAuth(
   request: Request,
   env: Env,
-): Promise<{ ok: true } | { ok: false; status: number; reason: string }> {
+): Promise<{ ok: true } | { ok: false; status: 403 | 500; error: string }> {
   const expectedSecret = env.INGEST_BEARER_TOKEN ?? "";
   const authHeader = request.headers.get("authorization") ?? "";
   const match = /^Bearer\s+(.+)$/i.exec(authHeader);
   if (!match) {
-    return { ok: false, status: 401, reason: "Missing Bearer token" };
+    return authFailure(403, "INGEST_MISSING_BEARER");
   }
 
   const secretValid = await timingSafeSecretEqual(match[1].trim(), expectedSecret);
   if (!secretValid) {
-    return { ok: false, status: 403, reason: "Invalid Bearer token" };
+    return authFailure(403, "INGEST_INVALID_BEARER");
   }
 
   if (isLocalhostBypass(request, env)) {
@@ -95,17 +128,17 @@ export async function verifyIngestAuth(
 
   const jwt = request.headers.get("cf-access-jwt-assertion");
   if (!jwt) {
-    return { ok: false, status: 401, reason: "Missing Access Service Token assertion" };
+    return authFailure(403, "INGEST_MISSING_JWT");
   }
 
   const teamDomain = env.CF_ACCESS_TEAM_DOMAIN?.trim();
   if (!teamDomain) {
-    return { ok: false, status: 500, reason: "Missing Cloudflare Access team domain" };
+    return authFailure(500, "INGEST_MISSING_TEAM_DOMAIN");
   }
 
   const audience = env.CF_INGEST_ACCESS_AUD?.trim();
   if (!audience) {
-    return { ok: false, status: 500, reason: "Missing Access Service Token audience" };
+    return authFailure(500, "INGEST_MISSING_AUD");
   }
 
   try {
@@ -116,7 +149,7 @@ export async function verifyIngestAuth(
     });
     return { ok: true };
   } catch {
-    return { ok: false, status: 403, reason: "Invalid Service Token JWT" };
+    return authFailure(403, "INGEST_INVALID_JWT");
   }
 }
 
@@ -137,6 +170,8 @@ export function jsonResponse(
       "Referrer-Policy": "same-origin",
       "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
       "Permissions-Policy": "geolocation=(), camera=(), microphone=()",
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Resource-Policy": "same-origin",
       "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
       ...extraHeaders,
     },
