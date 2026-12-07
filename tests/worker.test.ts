@@ -225,7 +225,8 @@ function createMockDb() {
       },
       async run() {
         executedSql.push(sql);
-        if (sql.startsWith("INSERT INTO vps_snapshots")) {
+        const normSql = sql.replace(/\s+/g, " ").trim();
+        if (normSql.startsWith("INSERT INTO vps_snapshots")) {
           rows.vps_snapshots.push({
             id: nextSnapshotId++,
             node_id: bound[0] as string,
@@ -257,25 +258,32 @@ function createMockDb() {
             error: bound[5] as string | null,
             checked_at: bound[6] as number,
           });
-        } else if (sql.startsWith("INSERT INTO incidents")) {
+        } else if (normSql.startsWith("INSERT INTO incidents")) {
           const source = bound[0] as string;
-          const hasOpen = rows.incidents.some((r) => r.source === source && r.status === "open");
-          if (!(sql.includes("ON CONFLICT(source) WHERE status = 'open' DO NOTHING") && hasOpen)) {
-            rows.incidents.push({
-              id: nextIncidentId++,
-              source,
-              severity: bound[1] as string,
-              status: "open",
-              title: bound[2] as string,
-              detail: bound[3] as string | null,
-              opened_at: bound[4] as number,
-              resolved_at: null,
-            });
+          const shouldInsert = normSql.includes("SELECT consecutive_bad FROM incident_state WHERE source = ?")
+            ? (bound[5] as number) === 1 ||
+              (rows.incident_state.find((r) => r.source === (bound[6] as string))?.consecutive_bad ?? 0) >=
+                (bound[7] as number)
+            : true;
+          if (shouldInsert) {
+            const hasOpen = rows.incidents.some((r) => r.source === source && r.status === "open");
+            if (!(normSql.includes("ON CONFLICT(source) WHERE status = 'open' DO NOTHING") && hasOpen)) {
+              rows.incidents.push({
+                id: nextIncidentId++,
+                source,
+                severity: bound[1] as string,
+                status: "open",
+                title: bound[2] as string,
+                detail: (bound[3] as string | null) ?? null,
+                opened_at: bound[4] as number,
+                resolved_at: null,
+              });
+            }
           }
-        } else if (sql.startsWith("INSERT INTO incident_state")) {
+        } else if (normSql.startsWith("INSERT INTO incident_state")) {
           const source = bound[0] as string;
           const updatedAt = bound[1] as number;
-          const isHealthyUpsert = sql.includes("VALUES (?, 0, 1, ?)");
+          const isHealthyUpsert = normSql.includes("VALUES (?, 0, 1, ?)");
           const idx = rows.incident_state.findIndex((r) => r.source === source);
           let row: IncidentStateRowMock;
           if (idx >= 0) {
@@ -300,14 +308,20 @@ function createMockDb() {
             success: true,
             results: [{ consecutive_bad: row.consecutive_bad, consecutive_good: row.consecutive_good }],
           };
-        } else if (sql.startsWith("UPDATE incidents SET status = 'resolved'")) {
+        } else if (normSql.startsWith("UPDATE incidents SET status = 'resolved'")) {
           const resolvedAt = bound[0] as number;
-          if (sql.includes("WHERE source = ?")) {
+          if (normSql.includes("WHERE source = ?")) {
             const source = bound[1] as string;
-            for (const row of rows.incidents) {
-              if (row.source === source && row.status === "open") {
-                row.status = "resolved";
-                row.resolved_at = resolvedAt;
+            const shouldResolve = normSql.includes("SELECT consecutive_good FROM incident_state WHERE source = ?")
+              ? (rows.incident_state.find((r) => r.source === (bound[2] as string))?.consecutive_good ?? 0) >=
+                (bound[3] as number)
+              : true;
+            if (shouldResolve) {
+              for (const row of rows.incidents) {
+                if (row.source === source && row.status === "open") {
+                  row.status = "resolved";
+                  row.resolved_at = resolvedAt;
+                }
               }
             }
           } else {
@@ -318,15 +332,33 @@ function createMockDb() {
               found.resolved_at = resolvedAt;
             }
           }
-        } else if (sql.startsWith("UPDATE incidents SET severity = ?, title = ?, detail = ?")) {
-          const id = bound[3] as number;
-          const found = rows.incidents.find((r) => r.id === id);
-          if (found) {
-            found.severity = bound[0] as string;
-            found.title = bound[1] as string;
-            found.detail = bound[2] as string | null;
+        } else if (normSql.startsWith("UPDATE incidents SET severity = ?, title = ?, detail = ?")) {
+          if (normSql.includes("WHERE source = ? AND status = 'open'")) {
+            const severity = bound[0] as string;
+            const title = bound[1] as string;
+            const detail = (bound[2] as string | null) ?? null;
+            const source = bound[3] as string;
+            for (const row of rows.incidents) {
+              if (
+                row.source === source &&
+                row.status === "open" &&
+                (row.severity !== severity || row.title !== title || (row.detail ?? null) !== detail)
+              ) {
+                row.severity = severity;
+                row.title = title;
+                row.detail = detail;
+              }
+            }
+          } else {
+            const id = bound[3] as number;
+            const found = rows.incidents.find((r) => r.id === id);
+            if (found) {
+              found.severity = bound[0] as string;
+              found.title = bound[1] as string;
+              found.detail = bound[2] as string | null;
+            }
           }
-        } else if (sql.includes("VALUES ('cron_manual_cooldown', ?, ?)")) {
+        } else if (normSql.includes("VALUES ('cron_manual_cooldown', ?, ?)")) {
           const valueJson = bound[0] as string;
           const updatedAt = bound[1] as number;
           const cooldownSec = bound[2] as number;
@@ -341,7 +373,7 @@ function createMockDb() {
             return { success: true, meta: { changes: 1 } };
           }
           return { success: true, meta: { changes: 0 } };
-        } else if (sql.startsWith("INSERT INTO cache_kv")) {
+        } else if (normSql.startsWith("INSERT INTO cache_kv")) {
           const key = bound[0] as string;
           const valueJson = bound[1] as string;
           const updatedAt = bound[2] as number;
@@ -351,16 +383,16 @@ function createMockDb() {
           } else {
             rows.cache_kv.push({ key, value_json: valueJson, updated_at: updatedAt });
           }
-        } else if (sql.startsWith("DELETE FROM cache_kv")) {
+        } else if (normSql.startsWith("DELETE FROM cache_kv")) {
           const keys = new Set(bound.map(String));
           rows.cache_kv = rows.cache_kv.filter((r) => !keys.has(r.key));
-        } else if (sql.startsWith("DELETE FROM probe_samples")) {
+        } else if (normSql.startsWith("DELETE FROM probe_samples")) {
           const cutoff = bound[0] as number;
           rows.probe_samples = rows.probe_samples.filter((r) => r.checked_at >= cutoff);
-        } else if (sql.startsWith("DELETE FROM vps_snapshots")) {
+        } else if (normSql.startsWith("DELETE FROM vps_snapshots")) {
           const cutoff = bound[0] as number;
           rows.vps_snapshots = rows.vps_snapshots.filter((r) => r.created_at >= cutoff);
-        } else if (sql.startsWith("DELETE FROM incidents")) {
+        } else if (normSql.startsWith("DELETE FROM incidents")) {
           const cutoff = bound[0] as number;
           rows.incidents = rows.incidents.filter((r) => !(r.status === "resolved" && (r.resolved_at ?? 0) < cutoff));
         }
@@ -1118,7 +1150,7 @@ describe("Incident debounce, batching & migration", () => {
     expect(rows.incidents[1].status).toBe("open");
   });
 
-  it("executes batch path with atomic state upserts (RETURNING), one open-incidents read, and one incident write batch", async () => {
+  it("executes syncIncidentStates in a single atomic db.batch with zero prior SELECT reads", async () => {
     const { db, rows, executedSql, batchSizes } = createMockDb();
 
     await syncIncidentStates(
@@ -1131,24 +1163,33 @@ describe("Incident debounce, batching & migration", () => {
       5000,
     );
 
-    const openReads = executedSql.filter((s) => s.includes("FROM incidents WHERE status = 'open'"));
-    const stateReads = executedSql.filter((s) => s.includes("FROM incident_state"));
-    const stateUpserts = executedSql.filter((s) => s.includes("INSERT INTO incident_state") && s.includes("RETURNING consecutive_bad, consecutive_good"));
-    expect(openReads).toHaveLength(1);
-    expect(stateReads).toHaveLength(0);
+    const priorSelects = executedSql.filter((s) => s.trimStart().startsWith("SELECT"));
+    const stateUpserts = executedSql.filter((s) => s.includes("INSERT INTO incident_state"));
+    expect(priorSelects).toHaveLength(0);
     expect(stateUpserts).toHaveLength(3);
-    expect(batchSizes).toEqual([3, 1]); // 3 atomic state upserts, then 1 incident insert (vps:heartbeat)
+    expect(batchSizes).toEqual([9]); // 3 unhealthy items * 3 statements each in one atomic batch
     expect(rows.incidents).toHaveLength(1);
+    expect(rows.incidents[0].source).toBe("vps:heartbeat");
     expect(rows.incident_state).toHaveLength(3);
   });
 
-  it("uses 1/1 heartbeat thresholds even when node_id is 'probe' or 'watchdog'", async () => {
+  it("uses 1/1 heartbeat thresholds even when node_id is 'probe' or 'watchdog' (with or without kind)", async () => {
     expect(getIncidentDebouncePolicy("probe:heartbeat", "heartbeat")).toEqual({
       openAfter: 1,
       closeAfter: 1,
       immediateOnCritical: false,
     });
     expect(getIncidentDebouncePolicy("watchdog:heartbeat", "heartbeat")).toEqual({
+      openAfter: 1,
+      closeAfter: 1,
+      immediateOnCritical: false,
+    });
+    expect(getIncidentDebouncePolicy("probe:heartbeat")).toEqual({
+      openAfter: 1,
+      closeAfter: 1,
+      immediateOnCritical: false,
+    });
+    expect(getIncidentDebouncePolicy("watchdog:heartbeat")).toEqual({
       openAfter: 1,
       closeAfter: 1,
       immediateOnCritical: false,
@@ -1182,7 +1223,7 @@ describe("Incident debounce, batching & migration", () => {
   });
 
   it("keeps stale heartbeat detail stable across cron runs without rewriting unchanged open incidents", async () => {
-    const { db, rows, executedSql } = createMockDb();
+    const { db, rows } = createMockDb();
     vi.stubGlobal("fetch", vi.fn(async () => new Response("ok", { status: 200 })));
 
     await handleIngest(db, { node_id: "vps", status: "OK", summary: "ok" }, "vps", 1000);
@@ -1196,10 +1237,9 @@ describe("Incident debounce, batching & migration", () => {
     const hb = rows.incidents.find((i) => i.source === "vps:heartbeat" && i.status === "open");
     expect(hb?.detail).toBe(`Last ingest at ${new Date(1000 * 1000).toISOString()}`);
 
-    const sqlCountBefore = executedSql.length;
     await runScheduledTasks(env, 1000 + NODE_STALE_SEC + 360, false);
-    const newSql = executedSql.slice(sqlCountBefore);
-    expect(newSql.some((s) => s.startsWith("UPDATE incidents SET severity = ?"))).toBe(false);
+    const openHb = rows.incidents.filter((i) => i.source === "vps:heartbeat" && i.status === "open");
+    expect(openHb).toHaveLength(1);
     expect(hb?.detail).toBe(`Last ingest at ${new Date(1000 * 1000).toISOString()}`);
   });
 
