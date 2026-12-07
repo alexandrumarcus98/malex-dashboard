@@ -1,5 +1,5 @@
 import { invalidateDashboardCaches } from "./api";
-import { syncIncidentState } from "./incidents";
+import { syncIncidentStates } from "./incidents";
 import type { ContainerState, PortState, VpsIngestPayload } from "./types";
 
 function finiteOrNull(value: unknown, min: number, max: number): number | null {
@@ -112,24 +112,26 @@ export async function handleIngest(
     )
     .run();
 
-  await Promise.all([
-    syncIncidentState(db, {
-      source: `watchdog:${nodeId}`,
-      isHealthy: status === "OK",
-      severity: status === "FAIL" ? "critical" : "warn",
-      title: `${nodeId} watchdog reported ${status}`,
-      detail: summary ? summary.split("\n").slice(0, 4).join(" | ") : null,
-      nowSec,
-    }),
-    syncIncidentState(db, {
-      source: `${nodeId}:heartbeat`,
-      isHealthy: true,
-      severity: "warn",
-      title: `${nodeId} heartbeat restored`,
-      detail: null,
-      nowSec,
-    }),
-  ]);
+  await syncIncidentStates(
+    db,
+    [
+      {
+        source: `watchdog:${nodeId}`,
+        isHealthy: status === "OK",
+        severity: status === "FAIL" ? "critical" : "warn",
+        title: `${nodeId} watchdog reported ${status}`,
+        detail: summary ? summary.split("\n").slice(0, 4).join(" | ") : null,
+      },
+      {
+        source: `${nodeId}:heartbeat`,
+        isHealthy: true,
+        severity: "warn",
+        title: `${nodeId} heartbeat restored`,
+        detail: null,
+      },
+    ],
+    nowSec,
+  );
 
   await invalidateDashboardCaches(db);
   return { ok: true, nodeId, status };

@@ -1,6 +1,6 @@
 import { invalidateDashboardCaches } from "./api";
 import { readCache, syncCfAnalytics, syncHealthchecks } from "./external";
-import { syncIncidentState } from "./incidents";
+import { syncIncidentStates } from "./incidents";
 import { getProbeTargets, runEdgeProbes } from "./probes";
 import { MANUAL_CRON_COOLDOWN_SEC, NODE_STALE_SEC, type Env } from "./types";
 
@@ -78,19 +78,20 @@ export async function runScheduledTasks(env: Env, nowSec: number, forceAnalytics
     .prepare("SELECT node_id, MAX(created_at) AS created_at FROM vps_snapshots GROUP BY node_id")
     .all<{ node_id: string; created_at: number }>();
 
-  await Promise.all(
+  await syncIncidentStates(
+    env.DB,
     (latestNodes.results ?? []).map((row) => {
       const stale = nowSec - row.created_at > NODE_STALE_SEC;
       const label = labelMap.get(row.node_id) ?? row.node_id;
-      return syncIncidentState(env.DB, {
+      return {
         source: `${row.node_id}:heartbeat`,
         isHealthy: !stale,
-        severity: "warn",
+        severity: "warn" as const,
         title: `${label} heartbeat delayed (>${STALE_MINUTES}m)`,
-        detail: `Last ingest ${Math.round((nowSec - row.created_at) / 60)}m ago`,
-        nowSec,
-      });
+        detail: `Last ingest at ${new Date(row.created_at * 1000).toISOString()}`,
+      };
     }),
+    nowSec,
   );
 
   // Prune raw samples older than 30 days and resolved incidents older than 90 days.
