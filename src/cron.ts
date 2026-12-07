@@ -8,48 +8,62 @@ const STALE_MINUTES = Math.round(NODE_STALE_SEC / 60);
 const TOKEN_EXPIRY_WARN_SEC = 14 * 86400;
 const TOKEN_EXPIRY_SOURCE_PREFIX = "token-expiry:";
 
-function parseTokenExpiries(rawJson?: string): Array<{ name: string; dateStr: string; expirySec: number }> {
+interface ParsedTokenExpiries {
+  ok: boolean;
+  entries: Array<{ name: string; dateStr: string; expiresAtSec: number }>;
+  invalidNames: Set<string>;
+}
+
+function parseTokenExpiries(rawJson?: string): ParsedTokenExpiries {
   const trimmed = rawJson?.trim();
   if (!trimmed) {
-    return [];
+    return { ok: true, entries: [], invalidNames: new Set() };
   }
   try {
     const parsed = JSON.parse(trimmed) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return [];
+      console.warn(JSON.stringify({ event: "config_invalid", source: "SERVICE_TOKEN_EXPIRIES_JSON", status: 0, ms: 0 }));
+      return { ok: false, entries: [], invalidNames: new Set() };
     }
-    const entries: Array<{ name: string; dateStr: string; expirySec: number }> = [];
+    const entries: Array<{ name: string; dateStr: string; expiresAtSec: number }> = [];
+    const invalidNames = new Set<string>();
     for (const [rawName, rawDate] of Object.entries(parsed as Record<string, unknown>)) {
       const name = rawName.trim();
+      if (!name) continue;
       const dateStr = typeof rawDate === "string" ? rawDate.trim() : "";
-      if (!name || !dateStr) continue;
-      const ms = Date.parse(dateStr);
-      if (Number.isNaN(ms)) {
-        console.warn(JSON.stringify({ event: "config_invalid", source: `token-expiry:${name}`, status: 0, ms: 0 }));
+      const ms = dateStr ? Date.parse(dateStr) : Number.NaN;
+      if (!dateStr || Number.isNaN(ms)) {
+        invalidNames.add(name);
+        console.warn(JSON.stringify({ event: "config_invalid", source: `${TOKEN_EXPIRY_SOURCE_PREFIX}${name}`, status: 0, ms: 0 }));
         continue;
       }
-      entries.push({ name, dateStr, expirySec: Math.floor(ms / 1000) });
+      entries.push({ name, dateStr, expiresAtSec: Math.floor(ms / 1000) });
     }
-    return entries;
+    return { ok: true, entries, invalidNames };
   } catch {
     console.warn(JSON.stringify({ event: "config_invalid", source: "SERVICE_TOKEN_EXPIRIES_JSON", status: 0, ms: 0 }));
-    return [];
+    return { ok: false, entries: [], invalidNames: new Set() };
   }
 }
 
 async function syncTokenExpiryWatch(db: D1Database, rawJson: string | undefined, nowSec: number): Promise<void> {
-  const entries = parseTokenExpiries(rawJson);
-  const activeSources = new Set(entries.map((e) => `${TOKEN_EXPIRY_SOURCE_PREFIX}${e.name}`));
+  const parsed = parseTokenExpiries(rawJson);
+  if (!parsed.ok) {
+    return;
+  }
+
+  const activeSources = new Set(parsed.entries.map((e) => `${TOKEN_EXPIRY_SOURCE_PREFIX}${e.name}`));
+  const invalidSources = new Set(Array.from(parsed.invalidNames, (name) => `${TOKEN_EXPIRY_SOURCE_PREFIX}${name}`));
 
   const openRows = await db
     .prepare("SELECT source FROM incidents WHERE source LIKE 'token-expiry:%' AND status = 'open'")
     .all<{ source: string }>();
 
-  const tasks: Promise<void>[] = [];
+  const incidentItems: Parameters<typeof syncIncidentStates>[1] = [];
 
-  for (const entry of entries) {
+  for (const entry of parsed.entries) {
     const source = `${TOKEN_EXPIRY_SOURCE_PREFIX}${entry.name}`;
-    const remainingSec = entry.expirySec - nowSec;
+    const remainingSec = entry.expiresAtSec - nowSec;
     const expiringSoon = remainingSec <= TOKEN_EXPIRY_WARN_SEC;
     const daysLeft = Math.ceil(remainingSec / 86400);
     const title =
@@ -57,34 +71,28 @@ async function syncTokenExpiryWatch(db: D1Database, rawJson: string | undefined,
         ? `Service token "${entry.name}" expired (${entry.dateStr})`
         : `Service token "${entry.name}" expires in ${daysLeft}d (${entry.dateStr})`;
 
-    tasks.push(
-      syncIncidentState(db, {
-        source,
-        isHealthy: !expiringSoon,
-        severity: "warn",
-        title,
-        detail: `Expires on ${entry.dateStr}`,
-        nowSec,
-      }),
-    );
+    incidentItems.push({
+      source,
+      isHealthy: !expiringSoon,
+      severity: "warn",
+      title,
+      detail: `Expires on ${entry.dateStr}`,
+    });
   }
 
   for (const row of openRows.results ?? []) {
-    if (!activeSources.has(row.source)) {
-      tasks.push(
-        syncIncidentState(db, {
-          source: row.source,
-          isHealthy: true,
-          severity: "warn",
-          title: "Service token expiry watch cleared",
-          detail: null,
-          nowSec,
-        }),
-      );
+    if (!activeSources.has(row.source) && !invalidSources.has(row.source)) {
+      incidentItems.push({
+        source: row.source,
+        isHealthy: true,
+        severity: "warn",
+        title: "Service token expiry watch cleared",
+        detail: null,
+      });
     }
   }
 
-  await Promise.all(tasks);
+  await syncIncidentStates(db, incidentItems, nowSec);
 }
 
 function parseHeartbeatLabels(rawJson?: string): Map<string, string> {

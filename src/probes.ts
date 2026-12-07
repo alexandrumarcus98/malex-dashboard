@@ -125,15 +125,6 @@ export async function runEdgeProbes(
   }
   const results = await Promise.all(targets.map((t) => probeOne(t, nowSec)));
 
-  const stmt = db.prepare(
-    "INSERT INTO probe_samples (target, ok, status_code, latency_ms, detail_json, error, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-  );
-  await db.batch(
-    results.map((r) =>
-      stmt.bind(r.target, r.ok ? 1 : 0, r.statusCode, r.latencyMs, r.detailJson, r.error, r.checkedAt),
-    ),
-  );
-
   for (const r of results) {
     if (!r.ok) {
       console.warn(
@@ -146,6 +137,15 @@ export async function runEdgeProbes(
       );
     }
   }
+
+  const stmt = db.prepare(
+    "INSERT INTO probe_samples (target, ok, status_code, latency_ms, detail_json, error, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  );
+  await db.batch(
+    results.map((r) =>
+      stmt.bind(r.target, r.ok ? 1 : 0, r.statusCode, r.latencyMs, r.detailJson, r.error, r.checkedAt),
+    ),
+  );
 
   await syncIncidentStates(
     db,

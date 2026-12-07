@@ -1254,6 +1254,63 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
     expect(rows.incidents.every((i) => i.status === "resolved")).toBe(true);
   });
 
+  it("preserves open token-expiry warnings on malformed JSON or unparseable entry dates", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { db, rows } = createMockDb();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("ok", { status: 200 })),
+    );
+
+    const nowSec = Math.floor(Date.parse("2027-01-05T00:00:00Z") / 1000);
+    await runScheduledTasks(
+      makeEnv(db, {
+        PROBE_TARGETS_JSON: "[]",
+        SERVICE_TOKEN_EXPIRIES_JSON: JSON.stringify({ "azure-fr": "2027-01-15" }),
+      }),
+      nowSec,
+    );
+    expect(rows.incidents.some((i) => i.source === "token-expiry:azure-fr" && i.status === "open")).toBe(true);
+
+    // Malformed JSON should preserve the open incident and log config_invalid
+    await runScheduledTasks(
+      makeEnv(db, {
+        PROBE_TARGETS_JSON: "[]",
+        SERVICE_TOKEN_EXPIRIES_JSON: "{not-valid-json",
+      }),
+      nowSec + 300,
+    );
+    expect(rows.incidents.some((i) => i.source === "token-expiry:azure-fr" && i.status === "open")).toBe(true);
+
+    // Non-object JSON (e.g., array) should also preserve the open incident
+    await runScheduledTasks(
+      makeEnv(db, {
+        PROBE_TARGETS_JSON: "[]",
+        SERVICE_TOKEN_EXPIRIES_JSON: "[]",
+      }),
+      nowSec + 600,
+    );
+    expect(rows.incidents.some((i) => i.source === "token-expiry:azure-fr" && i.status === "open")).toBe(true);
+
+    // Unparseable date for that entry should preserve the open incident
+    await runScheduledTasks(
+      makeEnv(db, {
+        PROBE_TARGETS_JSON: "[]",
+        SERVICE_TOKEN_EXPIRIES_JSON: JSON.stringify({ "azure-fr": "not-a-date" }),
+      }),
+      nowSec + 900,
+    );
+    expect(rows.incidents.some((i) => i.source === "token-expiry:azure-fr" && i.status === "open")).toBe(true);
+
+    const structuredLogs = warnSpy.mock.calls
+      .map((c) => String(c[0]))
+      .filter((s) => s.startsWith("{"))
+      .map((s) => JSON.parse(s) as { event: string; source: string; status: number; ms: number });
+    expect(structuredLogs).toContainEqual({ event: "config_invalid", source: "SERVICE_TOKEN_EXPIRIES_JSON", status: 0, ms: 0 });
+    expect(structuredLogs).toContainEqual({ event: "config_invalid", source: "token-expiry:azure-fr", status: 0, ms: 0 });
+    warnSpy.mockRestore();
+  });
+
   it("emits structured JSON logs on sync and probe failures", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { db } = createMockDb();
