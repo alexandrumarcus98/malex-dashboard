@@ -338,11 +338,18 @@ function createMockDb() {
             const title = bound[1] as string;
             const detail = (bound[2] as string | null) ?? null;
             const source = bound[3] as string;
+            const hasGuard = normSql.includes("AND (severity != ? OR title != ? OR detail IS NOT ?)");
+            const guardSeverity = hasGuard ? (bound[4] as string) : severity;
+            const guardTitle = hasGuard ? (bound[5] as string) : title;
+            const guardDetail = hasGuard ? ((bound[6] as string | null) ?? null) : detail;
             for (const row of rows.incidents) {
               if (
                 row.source === source &&
                 row.status === "open" &&
-                (row.severity !== severity || row.title !== title || (row.detail ?? null) !== detail)
+                (!hasGuard ||
+                  row.severity !== guardSeverity ||
+                  row.title !== guardTitle ||
+                  (row.detail ?? null) !== guardDetail)
               ) {
                 row.severity = severity;
                 row.title = title;

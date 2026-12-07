@@ -112,8 +112,15 @@ export async function syncIncidentStates(
   );
 
   const stmts: D1PreparedStatement[] = [];
-
+  const deduped = new Map<string, IncidentSyncItem>();
   for (const item of items) {
+    const prev = deduped.get(item.source);
+    if (!prev || (!item.isHealthy && (prev.isHealthy || (item.severity === "critical" && prev.severity !== "critical")))) {
+      deduped.set(item.source, item);
+    }
+  }
+
+  for (const item of deduped.values()) {
     const policy = getIncidentDebouncePolicy(item.source, item.kind);
 
     if (item.isHealthy) {
