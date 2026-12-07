@@ -4,7 +4,7 @@ import { getHistory, getOverview } from "../src/api";
 import { jsonResponse, timingSafeSecretEqual, verifyIngestAuth, verifyUserAccess } from "../src/auth";
 import { runScheduledTasks, tryAcquireManualCronCooldown } from "../src/cron";
 import { readCache, syncCfAnalytics, writeCache } from "../src/external";
-import { syncIncidentState, syncIncidentStates } from "../src/incidents";
+import { getIncidentDebouncePolicy, syncIncidentState, syncIncidentStates } from "../src/incidents";
 import worker from "../src/index";
 import { handleIngest } from "../src/ingest";
 import { runEdgeProbes } from "../src/probes";
@@ -274,25 +274,32 @@ function createMockDb() {
           }
         } else if (sql.startsWith("INSERT INTO incident_state")) {
           const source = bound[0] as string;
-          const consecutiveBad = bound[1] as number;
-          const consecutiveGood = bound[2] as number;
-          const updatedAt = bound[3] as number;
+          const updatedAt = bound[1] as number;
+          const isHealthyUpsert = sql.includes("VALUES (?, 0, 1, ?)");
           const idx = rows.incident_state.findIndex((r) => r.source === source);
+          let row: IncidentStateRowMock;
           if (idx >= 0) {
-            rows.incident_state[idx] = {
+            const prev = rows.incident_state[idx];
+            row = {
               source,
-              consecutive_bad: consecutiveBad,
-              consecutive_good: consecutiveGood,
+              consecutive_bad: isHealthyUpsert ? 0 : prev.consecutive_bad + 1,
+              consecutive_good: isHealthyUpsert ? prev.consecutive_good + 1 : 0,
               updated_at: updatedAt,
             };
+            rows.incident_state[idx] = row;
           } else {
-            rows.incident_state.push({
+            row = {
               source,
-              consecutive_bad: consecutiveBad,
-              consecutive_good: consecutiveGood,
+              consecutive_bad: isHealthyUpsert ? 0 : 1,
+              consecutive_good: isHealthyUpsert ? 1 : 0,
               updated_at: updatedAt,
-            });
+            };
+            rows.incident_state.push(row);
           }
+          return {
+            success: true,
+            results: [{ consecutive_bad: row.consecutive_bad, consecutive_good: row.consecutive_good }],
+          };
         } else if (sql.startsWith("UPDATE incidents SET status = 'resolved'")) {
           const resolvedAt = bound[0] as number;
           if (sql.includes("WHERE source = ?")) {
@@ -1111,27 +1118,67 @@ describe("Incident debounce, batching & migration", () => {
     expect(rows.incidents[1].status).toBe("open");
   });
 
-  it("executes batch path with one read of open incidents + incident_state and one db.batch() write", async () => {
+  it("executes batch path with atomic state upserts (RETURNING), one open-incidents read, and one incident write batch", async () => {
     const { db, rows, executedSql, batchSizes } = createMockDb();
 
     await syncIncidentStates(
       db,
       [
-        { source: "probe:site-apex", isHealthy: false, severity: "critical", title: "apex down", detail: "502" },
-        { source: "probe:api-health", isHealthy: false, severity: "critical", title: "api down", detail: "503" },
-        { source: "vps:heartbeat", isHealthy: false, severity: "warn", title: "vps stale", detail: "Last ingest at 2026-01-01T00:00:00.000Z" },
+        { source: "probe:site-apex", kind: "probe", isHealthy: false, severity: "critical", title: "apex down", detail: "502" },
+        { source: "probe:api-health", kind: "probe", isHealthy: false, severity: "critical", title: "api down", detail: "503" },
+        { source: "vps:heartbeat", kind: "heartbeat", isHealthy: false, severity: "warn", title: "vps stale", detail: "Last ingest at 2026-01-01T00:00:00.000Z" },
       ],
       5000,
     );
 
     const openReads = executedSql.filter((s) => s.includes("FROM incidents WHERE status = 'open'"));
     const stateReads = executedSql.filter((s) => s.includes("FROM incident_state"));
+    const stateUpserts = executedSql.filter((s) => s.includes("INSERT INTO incident_state") && s.includes("RETURNING consecutive_bad, consecutive_good"));
     expect(openReads).toHaveLength(1);
-    expect(stateReads).toHaveLength(1);
-    expect(batchSizes).toHaveLength(1);
-    expect(batchSizes[0]).toBe(4); // 1 incident insert (vps:heartbeat) + 3 incident_state upserts
+    expect(stateReads).toHaveLength(0);
+    expect(stateUpserts).toHaveLength(3);
+    expect(batchSizes).toEqual([3, 1]); // 3 atomic state upserts, then 1 incident insert (vps:heartbeat)
     expect(rows.incidents).toHaveLength(1);
     expect(rows.incident_state).toHaveLength(3);
+  });
+
+  it("uses 1/1 heartbeat thresholds even when node_id is 'probe' or 'watchdog'", async () => {
+    expect(getIncidentDebouncePolicy("probe:heartbeat", "heartbeat")).toEqual({
+      openAfter: 1,
+      closeAfter: 1,
+      immediateOnCritical: false,
+    });
+    expect(getIncidentDebouncePolicy("watchdog:heartbeat", "heartbeat")).toEqual({
+      openAfter: 1,
+      closeAfter: 1,
+      immediateOnCritical: false,
+    });
+
+    const { db, rows } = createMockDb();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("ok", { status: 200 })));
+
+    await handleIngest(db, { node_id: "probe", status: "OK", summary: "ok" }, "vps", 1000);
+    await handleIngest(db, { node_id: "watchdog", status: "OK", summary: "ok" }, "vps", 1000);
+
+    const env = makeEnv(db, {
+      HEALTHCHECKS_API_KEY: undefined,
+      CF_ANALYTICS_TOKEN: undefined,
+      PROBE_TARGETS_JSON: "[]",
+    });
+
+    // Single stale cron run must open both heartbeat incidents immediately (openAfter = 1)
+    const staleAt = 1000 + NODE_STALE_SEC + 60;
+    await runScheduledTasks(env, staleAt, false);
+    const probeHb = rows.incidents.find((i) => i.source === "probe:heartbeat");
+    const watchdogHb = rows.incidents.find((i) => i.source === "watchdog:heartbeat");
+    expect(probeHb?.status).toBe("open");
+    expect(watchdogHb?.status).toBe("open");
+
+    // Single healthy ingest must resolve each heartbeat incident immediately (closeAfter = 1)
+    await handleIngest(db, { node_id: "probe", status: "OK", summary: "ok" }, "vps", staleAt + 60);
+    await handleIngest(db, { node_id: "watchdog", status: "OK", summary: "ok" }, "vps", staleAt + 60);
+    expect(probeHb?.status).toBe("resolved");
+    expect(watchdogHb?.status).toBe("resolved");
   });
 
   it("keeps stale heartbeat detail stable across cron runs without rewriting unchanged open incidents", async () => {

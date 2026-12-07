@@ -1,5 +1,8 @@
+export type IncidentSourceKind = "probe" | "watchdog" | "heartbeat";
+
 export interface IncidentSyncItem {
   source: string;
+  kind?: IncidentSourceKind;
   isHealthy: boolean;
   severity: "warn" | "critical";
   title: string;
@@ -18,26 +21,38 @@ const DEFAULT_DEBOUNCE_POLICY: IncidentDebouncePolicy = {
   immediateOnCritical: false,
 };
 
+const POLICY_BY_KIND: Record<IncidentSourceKind, IncidentDebouncePolicy> = {
+  probe: { openAfter: 2, closeAfter: 2, immediateOnCritical: false },
+  watchdog: { openAfter: 2, closeAfter: 3, immediateOnCritical: true },
+  heartbeat: { openAfter: 1, closeAfter: 1, immediateOnCritical: false },
+};
+
 const SOURCE_DEBOUNCE_RULES: Array<{
   match: (source: string) => boolean;
   policy: IncidentDebouncePolicy;
 }> = [
   {
     match: (source) => source.startsWith("probe:"),
-    policy: { openAfter: 2, closeAfter: 2, immediateOnCritical: false },
+    policy: POLICY_BY_KIND.probe,
   },
   {
     match: (source) => source.startsWith("watchdog:"),
-    policy: { openAfter: 2, closeAfter: 3, immediateOnCritical: true },
+    policy: POLICY_BY_KIND.watchdog,
   },
   {
     match: (source) => source.endsWith(":heartbeat"),
-    policy: { openAfter: 1, closeAfter: 1, immediateOnCritical: false },
+    policy: POLICY_BY_KIND.heartbeat,
   },
 ];
 
-/** Return the debounce thresholds for a given incident source. */
-export function getIncidentDebouncePolicy(source: string): IncidentDebouncePolicy {
+/** Return the debounce thresholds for a given incident source and optional explicit kind. */
+export function getIncidentDebouncePolicy(
+  source: string,
+  kind?: IncidentSourceKind,
+): IncidentDebouncePolicy {
+  if (kind !== undefined) {
+    return POLICY_BY_KIND[kind];
+  }
   for (const rule of SOURCE_DEBOUNCE_RULES) {
     if (rule.match(source)) {
       return rule.policy;
@@ -54,17 +69,15 @@ interface OpenIncidentRow {
   detail: string | null;
 }
 
-interface IncidentStateRow {
-  source: string;
+interface IncidentStateCounts {
   consecutive_bad: number;
   consecutive_good: number;
-  updated_at: number;
 }
 
 /**
  * Batch-synchronize open/resolved incident states with per-source debouncing.
- * Reads all open incidents and incident_state rows once, computes transitions in memory,
- * and executes all writes in a single db.batch(...) call.
+ * Atomically increments/resets incident_state counters in a single db.batch(...)
+ * with RETURNING, then executes all resulting incident writes in one db.batch(...).
  */
 export async function syncIncidentStates(
   db: D1Database,
@@ -75,15 +88,36 @@ export async function syncIncidentStates(
     return;
   }
 
-  const [openRes, stateRes] = await Promise.all([
+  const healthyUpsertStmt = db.prepare(
+    `INSERT INTO incident_state (source, consecutive_bad, consecutive_good, updated_at)
+     VALUES (?, 0, 1, ?)
+     ON CONFLICT(source) DO UPDATE SET
+       consecutive_bad = 0,
+       consecutive_good = incident_state.consecutive_good + 1,
+       updated_at = excluded.updated_at
+     RETURNING consecutive_bad, consecutive_good`,
+  );
+  const unhealthyUpsertStmt = db.prepare(
+    `INSERT INTO incident_state (source, consecutive_bad, consecutive_good, updated_at)
+     VALUES (?, 1, 0, ?)
+     ON CONFLICT(source) DO UPDATE SET
+       consecutive_bad = incident_state.consecutive_bad + 1,
+       consecutive_good = 0,
+       updated_at = excluded.updated_at
+     RETURNING consecutive_bad, consecutive_good`,
+  );
+
+  const stateUpserts = items.map((item) =>
+    (item.isHealthy ? healthyUpsertStmt : unhealthyUpsertStmt).bind(item.source, nowSec),
+  );
+
+  const [openRes, stateResults] = await Promise.all([
     db
       .prepare(
         "SELECT id, source, severity, title, detail FROM incidents WHERE status = 'open' ORDER BY opened_at DESC, id DESC",
       )
       .all<OpenIncidentRow>(),
-    db
-      .prepare("SELECT source, consecutive_bad, consecutive_good, updated_at FROM incident_state")
-      .all<IncidentStateRow>(),
+    db.batch<IncidentStateCounts>(stateUpserts),
   ]);
 
   const openBySource = new Map<string, OpenIncidentRow>();
@@ -93,28 +127,17 @@ export async function syncIncidentStates(
     }
   }
 
-  const stateBySource = new Map<string, { consecutive_bad: number; consecutive_good: number }>();
-  for (const row of stateRes.results ?? []) {
-    stateBySource.set(row.source, {
-      consecutive_bad: row.consecutive_bad,
-      consecutive_good: row.consecutive_good,
-    });
-  }
-
   const writes: D1PreparedStatement[] = [];
-  const dirtySources = new Set<string>();
 
-  for (const item of items) {
-    const policy = getIncidentDebouncePolicy(item.source);
-    const prev = stateBySource.get(item.source) ?? { consecutive_bad: 0, consecutive_good: 0 };
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const counts = stateResults[i]?.results?.[0];
+    const nextBad = counts?.consecutive_bad ?? (item.isHealthy ? 0 : 1);
+    const nextGood = counts?.consecutive_good ?? (item.isHealthy ? 1 : 0);
+    const policy = getIncidentDebouncePolicy(item.source, item.kind);
     const existing = openBySource.get(item.source) ?? null;
 
-    let nextBad: number;
-    let nextGood: number;
-
     if (item.isHealthy) {
-      nextBad = 0;
-      nextGood = Math.min(policy.closeAfter, prev.consecutive_good + 1);
       if (existing && nextGood >= policy.closeAfter) {
         writes.push(
           db
@@ -124,8 +147,6 @@ export async function syncIncidentStates(
         openBySource.delete(item.source);
       }
     } else {
-      nextBad = Math.min(policy.openAfter, prev.consecutive_bad + 1);
-      nextGood = 0;
       const effectiveOpenAfter =
         policy.immediateOnCritical && item.severity === "critical" ? 1 : policy.openAfter;
       const nextDetail = item.detail ?? null;
@@ -163,25 +184,6 @@ export async function syncIncidentStates(
         });
       }
     }
-
-    if (nextBad !== prev.consecutive_bad || nextGood !== prev.consecutive_good) {
-      stateBySource.set(item.source, { consecutive_bad: nextBad, consecutive_good: nextGood });
-      dirtySources.add(item.source);
-    }
-  }
-
-  const upsertStateStmt = db.prepare(
-    `INSERT INTO incident_state (source, consecutive_bad, consecutive_good, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(source) DO UPDATE SET
-       consecutive_bad = excluded.consecutive_bad,
-       consecutive_good = excluded.consecutive_good,
-       updated_at = excluded.updated_at`,
-  );
-
-  for (const source of dirtySources) {
-    const st = stateBySource.get(source)!;
-    writes.push(upsertStateStmt.bind(source, st.consecutive_bad, st.consecutive_good, nowSec));
   }
 
   if (writes.length > 0) {
@@ -202,6 +204,7 @@ export async function syncIncidentState(
     [
       {
         source: params.source,
+        kind: params.kind,
         isHealthy: params.isHealthy,
         severity: params.severity,
         title: params.title,

@@ -85,6 +85,7 @@ export async function runScheduledTasks(env: Env, nowSec: number, forceAnalytics
       const label = labelMap.get(row.node_id) ?? row.node_id;
       return {
         source: `${row.node_id}:heartbeat`,
+        kind: "heartbeat" as const,
         isHealthy: !stale,
         severity: "warn" as const,
         title: `${label} heartbeat delayed (>${STALE_MINUTES}m)`,

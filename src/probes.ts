@@ -138,6 +138,7 @@ export async function runEdgeProbes(
     db,
     results.map((r) => ({
       source: `probe:${r.target}`,
+      kind: "probe" as const,
       isHealthy: r.ok,
       severity: "critical" as const,
       title: `${r.label} unreachable or unhealthy`,

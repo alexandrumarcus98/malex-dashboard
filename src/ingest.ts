@@ -117,6 +117,7 @@ export async function handleIngest(
     [
       {
         source: `watchdog:${nodeId}`,
+        kind: "watchdog" as const,
         isHealthy: status === "OK",
         severity: status === "FAIL" ? "critical" : "warn",
         title: `${nodeId} watchdog reported ${status}`,
@@ -124,6 +125,7 @@ export async function handleIngest(
       },
       {
         source: `${nodeId}:heartbeat`,
+        kind: "heartbeat" as const,
         isHealthy: true,
         severity: "warn",
         title: `${nodeId} heartbeat restored`,
