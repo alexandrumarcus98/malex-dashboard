@@ -25,7 +25,7 @@ jobs:
       - run: pnpm lint
       - run: pnpm build
       - run: pnpm typecheck
-      - run: pnpm test
+      - run: pnpm test:coverage
 
   secret-scan:
     runs-on: ubuntu-latest
