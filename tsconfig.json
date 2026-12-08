@@ -6,6 +6,7 @@
     "lib": ["ES2023"],
     "types": ["@cloudflare/workers-types"],
     "strict": true,
+    "allowJs": true,
     "noEmit": true,
     "skipLibCheck": true,
     "isolatedModules": true,
