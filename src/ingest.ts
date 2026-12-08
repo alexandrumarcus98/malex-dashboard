@@ -123,6 +123,16 @@ export async function handleIngest(
   const containers = sanitizeContainers(body.containers);
   const ports = sanitizePorts(body.ports);
   const summary = typeof body.summary === "string" ? body.summary.slice(0, 4096) : null;
+  let storedSummary: string | null = summary;
+  if (summary !== null) {
+    const prevSummary = await db
+      .prepare("SELECT summary FROM vps_snapshots WHERE node_id = ? AND summary IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1")
+      .bind(nodeId)
+      .first<{ summary: string | null }>();
+    if (prevSummary?.summary === summary) {
+      storedSummary = null;
+    }
+  }
 
   await db
     .prepare(
@@ -148,7 +158,7 @@ export async function handleIngest(
       auxRunning !== null ? Math.round(auxRunning) : null,
       auxTotal !== null ? Math.round(auxTotal) : null,
       JSON.stringify(ports),
-      summary,
+      storedSummary,
       nowSec,
     )
     .run();

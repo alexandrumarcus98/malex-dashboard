@@ -95,9 +95,15 @@ async function syncTokenExpiryWatch(db: D1Database, rawJson: string | undefined,
   await syncIncidentStates(db, incidentItems, nowSec);
 }
 
+let cachedHeartbeatLabels: { raw: string | undefined; value: Map<string, string> } | null = null;
+
 function parseHeartbeatLabels(rawJson?: string): Map<string, string> {
+  if (cachedHeartbeatLabels && cachedHeartbeatLabels.raw === rawJson) {
+    return cachedHeartbeatLabels.value;
+  }
   const labels = new Map<string, string>();
   if (!rawJson || !rawJson.trim()) {
+    cachedHeartbeatLabels = { raw: rawJson, value: labels };
     return labels;
   }
   try {
@@ -120,6 +126,7 @@ function parseHeartbeatLabels(rawJson?: string): Map<string, string> {
   } catch {
     // Ignore invalid HEARTBEAT_NODES_JSON override.
   }
+  cachedHeartbeatLabels = { raw: rawJson, value: labels };
   return labels;
 }
 

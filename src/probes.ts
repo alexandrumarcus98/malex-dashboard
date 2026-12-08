@@ -15,38 +15,48 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+let cachedProbeTargets: { raw: string | undefined; value: ProbeTarget[] } | null = null;
+
 /** Parse PROBE_TARGETS_JSON env override, falling back to DEFAULT_PROBE_TARGETS if unset or invalid. */
 export function getProbeTargets(rawJson?: string): ProbeTarget[] {
-  if (!rawJson || !rawJson.trim()) {
-    return DEFAULT_PROBE_TARGETS;
+  if (cachedProbeTargets && cachedProbeTargets.raw === rawJson) {
+    return cachedProbeTargets.value;
   }
-  try {
-    const parsed = JSON.parse(rawJson) as unknown;
-    if (!Array.isArray(parsed)) {
+  const compute = (): ProbeTarget[] => {
+    if (!rawJson || !rawJson.trim()) {
       return DEFAULT_PROBE_TARGETS;
     }
-    if (parsed.length === 0) {
-      return [];
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (!Array.isArray(parsed)) {
+        return DEFAULT_PROBE_TARGETS;
+      }
+      if (parsed.length === 0) {
+        return [];
+      }
+      const targets: ProbeTarget[] = [];
+      for (const item of parsed.slice(0, 16)) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const id = typeof rec.id === "string" ? rec.id.trim().slice(0, 48) : "";
+        const label = typeof rec.label === "string" ? rec.label.trim().slice(0, 80) : "";
+        const url = typeof rec.url === "string" ? rec.url.trim() : "";
+        if (!id || !label || !url || !isValidHttpUrl(url)) continue;
+        targets.push({
+          id,
+          label,
+          url,
+          parseJson: Boolean(rec.parseJson),
+        });
+      }
+      return targets.length > 0 ? targets : DEFAULT_PROBE_TARGETS;
+    } catch {
+      return DEFAULT_PROBE_TARGETS;
     }
-    const targets: ProbeTarget[] = [];
-    for (const item of parsed.slice(0, 16)) {
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const id = typeof rec.id === "string" ? rec.id.trim().slice(0, 48) : "";
-      const label = typeof rec.label === "string" ? rec.label.trim().slice(0, 80) : "";
-      const url = typeof rec.url === "string" ? rec.url.trim() : "";
-      if (!id || !label || !url || !isValidHttpUrl(url)) continue;
-      targets.push({
-        id,
-        label,
-        url,
-        parseJson: Boolean(rec.parseJson),
-      });
-    }
-    return targets.length > 0 ? targets : DEFAULT_PROBE_TARGETS;
-  } catch {
-    return DEFAULT_PROBE_TARGETS;
-  }
+  };
+  const value = compute();
+  cachedProbeTargets = { raw: rawJson, value };
+  return value;
 }
 
 async function probeOne(target: ProbeTarget, nowSec: number): Promise<ProbeResult> {

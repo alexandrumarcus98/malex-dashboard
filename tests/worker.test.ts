@@ -87,6 +87,13 @@ function createMockDb() {
       },
       async first<T>() {
         executedSql.push(sql);
+        if (sql.includes("SELECT summary FROM vps_snapshots WHERE node_id = ? AND summary IS NOT NULL")) {
+          const nodeId = bound[0] as string;
+          const match = rows.vps_snapshots
+            .filter((r) => r.node_id === nodeId && r.summary !== null)
+            .sort((a, b) => b.created_at - a.created_at || b.id - a.id)[0];
+          return (match ? { summary: match.summary } : null) as T | null;
+        }
         if (sql.includes("FROM incidents") && sql.includes("status = 'open'")) {
           const source = bound[0] as string;
           const matches = rows.incidents
@@ -131,12 +138,22 @@ function createMockDb() {
               byNode.set(row.node_id, row);
             }
           }
-          const ordered = [...byNode.values()].sort((a, b) => {
-            const aRank = a.node_id === primaryNodeId ? 0 : 1;
-            const bRank = b.node_id === primaryNodeId ? 0 : 1;
-            if (aRank !== bRank) return aRank - bRank;
-            return a.node_id.localeCompare(b.node_id);
-          });
+          const ordered = [...byNode.values()]
+            .sort((a, b) => {
+              const aRank = a.node_id === primaryNodeId ? 0 : 1;
+              const bRank = b.node_id === primaryNodeId ? 0 : 1;
+              if (aRank !== bRank) return aRank - bRank;
+              return a.node_id.localeCompare(b.node_id);
+            })
+            .map((row) => {
+              if (row.summary !== null) {
+                return { ...row, resolved_summary: row.summary };
+              }
+              const lastNonNull = rows.vps_snapshots
+                .filter((s) => s.node_id === row.node_id && s.summary !== null)
+                .sort((a, b) => b.created_at - a.created_at || b.id - a.id)[0];
+              return { ...row, resolved_summary: lastNonNull?.summary ?? null };
+            });
           return { results: ordered as T[] };
         }
         if (sql.includes("GROUP BY target")) {
@@ -831,6 +848,21 @@ describe("getOverview & getHistory", () => {
     withSessionSpy.mockClear();
     await getOverview(env, "alice@example.com", 20_001, true);
     expect(withSessionSpy).not.toHaveBeenCalled();
+  });
+
+  it("stores NULL summary when unchanged from previous node snapshot and falls back on overview read", async () => {
+    const { db, rows } = createMockDb();
+    const env = makeEnv(db);
+
+    await handleIngest(db, { node_id: "vps", status: "OK", summary: "all green" }, "vps", 30_000);
+    await handleIngest(db, { node_id: "vps", status: "OK", summary: "all green" }, "vps", 30_300);
+
+    expect(rows.vps_snapshots).toHaveLength(2);
+    expect(rows.vps_snapshots[0].summary).toBe("all green");
+    expect(rows.vps_snapshots[1].summary).toBeNull();
+
+    const ov = (await getOverview(env, "alice@example.com", 30_310)) as { vps: { summary: string | null } };
+    expect(ov.vps.summary).toBe("all green");
   });
 });
 

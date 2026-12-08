@@ -51,52 +51,72 @@ const DEFAULT_BACKUP_LABELS: BackupLabels = {
   sync: "Remote sync",
 };
 
+let cachedLinks: { raw: string | undefined; value: DashboardLink[] } | null = null;
+
 function parseDashboardLinks(rawJson?: string): DashboardLink[] {
-  if (!rawJson || !rawJson.trim()) {
-    return DEFAULT_LINKS;
+  if (cachedLinks && cachedLinks.raw === rawJson) {
+    return cachedLinks.value;
   }
-  try {
-    const parsed = JSON.parse(rawJson) as unknown;
-    if (!Array.isArray(parsed)) return DEFAULT_LINKS;
-    const links: DashboardLink[] = [];
-    for (const item of parsed.slice(0, 8)) {
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const label = typeof rec.label === "string" ? rec.label.trim().slice(0, 32) : "";
-      const url = typeof rec.url === "string" ? rec.url.trim() : "";
-      if (!label || !url) continue;
-      try {
-        const parsedUrl = new URL(url);
-        if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") continue;
-        links.push({ label, url: parsedUrl.toString() });
-      } catch {
-        continue;
-      }
+  const compute = (): DashboardLink[] => {
+    if (!rawJson || !rawJson.trim()) {
+      return DEFAULT_LINKS;
     }
-    return parsed.length === 0 ? [] : links.length > 0 ? links : DEFAULT_LINKS;
-  } catch {
-    return DEFAULT_LINKS;
-  }
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (!Array.isArray(parsed)) return DEFAULT_LINKS;
+      const links: DashboardLink[] = [];
+      for (const item of parsed.slice(0, 8)) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const label = typeof rec.label === "string" ? rec.label.trim().slice(0, 32) : "";
+        const url = typeof rec.url === "string" ? rec.url.trim() : "";
+        if (!label || !url) continue;
+        try {
+          const parsedUrl = new URL(url);
+          if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") continue;
+          links.push({ label, url: parsedUrl.toString() });
+        } catch {
+          continue;
+        }
+      }
+      return parsed.length === 0 ? [] : links.length > 0 ? links : DEFAULT_LINKS;
+    } catch {
+      return DEFAULT_LINKS;
+    }
+  };
+  const value = compute();
+  cachedLinks = { raw: rawJson, value };
+  return value;
 }
 
+let cachedBackupLabels: { raw: string | undefined; value: BackupLabels } | null = null;
+
 function parseBackupLabels(rawJson?: string): BackupLabels {
-  if (!rawJson || !rawJson.trim()) {
-    return DEFAULT_BACKUP_LABELS;
+  if (cachedBackupLabels && cachedBackupLabels.raw === rawJson) {
+    return cachedBackupLabels.value;
   }
-  try {
-    const parsed = JSON.parse(rawJson) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  const compute = (): BackupLabels => {
+    if (!rawJson || !rawJson.trim()) {
       return DEFAULT_BACKUP_LABELS;
     }
-    const rec = parsed as Record<string, unknown>;
-    return {
-      primary: typeof rec.primary === "string" && rec.primary.trim() ? rec.primary.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.primary,
-      app: typeof rec.app === "string" && rec.app.trim() ? rec.app.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.app,
-      sync: typeof rec.sync === "string" && rec.sync.trim() ? rec.sync.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.sync,
-    };
-  } catch {
-    return DEFAULT_BACKUP_LABELS;
-  }
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return DEFAULT_BACKUP_LABELS;
+      }
+      const rec = parsed as Record<string, unknown>;
+      return {
+        primary: typeof rec.primary === "string" && rec.primary.trim() ? rec.primary.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.primary,
+        app: typeof rec.app === "string" && rec.app.trim() ? rec.app.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.app,
+        sync: typeof rec.sync === "string" && rec.sync.trim() ? rec.sync.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.sync,
+      };
+    } catch {
+      return DEFAULT_BACKUP_LABELS;
+    }
+  };
+  const value = compute();
+  cachedBackupLabels = { raw: rawJson, value };
+  return value;
 }
 
 export async function invalidateDashboardCaches(db: D1Database): Promise<void> {
@@ -131,6 +151,7 @@ interface VpsSnapshotRow {
   aux_total: number | null;
   ports_json: string | null;
   summary: string | null;
+  resolved_summary?: string | null;
   created_at: number;
 }
 
@@ -193,7 +214,13 @@ export async function getOverview(
          FROM nodes
          WHERE nodes.node_id IS NOT NULL
        )
-       SELECT v.*
+       SELECT v.*, COALESCE(
+         v.summary,
+         (SELECT s2.summary FROM vps_snapshots s2
+          WHERE s2.node_id = v.node_id AND s2.summary IS NOT NULL
+          ORDER BY s2.created_at DESC, s2.id DESC
+          LIMIT 1)
+       ) AS resolved_summary
        FROM nodes n
        JOIN vps_snapshots v ON v.id = (
          SELECT s.id FROM vps_snapshots s
@@ -306,7 +333,7 @@ export async function getOverview(
     auxRunning: r.aux_running,
     auxTotal: r.aux_total,
     ports: safeJsonParse(r.ports_json, []),
-    summary: r.summary,
+    summary: r.resolved_summary ?? r.summary,
     createdAt: r.created_at,
   }));
 
