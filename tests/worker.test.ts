@@ -210,6 +210,12 @@ function createMockDb() {
         if (sql.includes("FROM incident_state")) {
           return { results: [...rows.incident_state] as T[] };
         }
+        if (sql.includes("SELECT source FROM incidents WHERE source LIKE 'token-expiry:%' AND status = 'open'")) {
+          const results = rows.incidents
+            .filter((r) => r.source.startsWith("token-expiry:") && r.status === "open")
+            .map((r) => ({ source: r.source }));
+          return { results: results as T[] };
+        }
         if (sql.includes("FROM incidents ORDER BY")) {
           const results = [...rows.incidents]
             .sort((a, b) => {
@@ -484,15 +490,18 @@ describe("verifyIngestAuth", () => {
   });
 
   it("requires Access Service Token assertion in non-localhost production traffic", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const reqProd = new Request("https://ops.example.com/api/ingest/vps", {
       method: "POST",
       headers: { Authorization: "Bearer top-secret-123" },
     });
     const res = await verifyIngestAuth(reqProd, { ...baseEnv, LOCAL_DEV_BYPASS: undefined } as unknown as Env);
-    expect(res).toEqual({ ok: false, status: 401, reason: "Missing Access Service Token assertion" });
+    expect(res).toEqual({ ok: false, status: 403, error: "Forbidden" });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("INGEST_MISSING_JWT"));
   });
 
   it("enforces strict CF_INGEST_ACCESS_AUD separation and rejects user-audience JWTs", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { publicKey, privateKey } = await generateKeyPair("RS256");
     const jwk = await exportJWK(publicKey);
     jwk.kid = "kid-1";
@@ -527,8 +536,9 @@ describe("verifyIngestAuth", () => {
     expect(await verifyIngestAuth(reqWithUserJwt, prodEnv)).toEqual({
       ok: false,
       status: 403,
-      reason: "Invalid Service Token JWT",
+      error: "Forbidden",
     });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("INGEST_INVALID_JWT"));
 
     const ingestJwt = await new SignJWT({ sub: "service-token" })
       .setProtectedHeader({ alg: "RS256", kid: "kid-1" })
@@ -860,6 +870,8 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
     expect(res.headers.get("Referrer-Policy")).toBe("same-origin");
     expect(res.headers.get("Strict-Transport-Security")).toBe("max-age=31536000; includeSubDomains");
     expect(res.headers.get("Permissions-Policy")).toBe("geolocation=(), camera=(), microphone=()");
+    expect(res.headers.get("Cross-Origin-Opener-Policy")).toBe("same-origin");
+    expect(res.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
     expect(res.headers.get("Content-Security-Policy")).toBe("default-src 'none'; frame-ancestors 'none'");
 
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -940,19 +952,21 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
   });
 
   it("fails closed with 500 in verifyUserAccess when CF_ACCESS_AUD or team domain is unset", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { db } = createMockDb();
     const req = new Request("https://ops.example.com/api/overview", {
       headers: { "cf-access-jwt-assertion": "dummy.jwt.token" },
     });
 
     const missingAud = await verifyUserAccess(req, makeEnv(db, { LOCAL_DEV_BYPASS: "false", CF_ACCESS_AUD: "" }));
-    expect(missingAud).toEqual({ ok: false, status: 500, reason: "Missing Cloudflare Access configuration" });
+    expect(missingAud).toEqual({ ok: false, status: 500, error: "Unavailable" });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("USER_MISSING_CONFIG"));
 
     const missingDomain = await verifyUserAccess(
       req,
       makeEnv(db, { LOCAL_DEV_BYPASS: "false", CF_ACCESS_TEAM_DOMAIN: "   " }),
     );
-    expect(missingDomain).toEqual({ ok: false, status: 500, reason: "Missing Cloudflare Access configuration" });
+    expect(missingDomain).toEqual({ ok: false, status: 500, error: "Unavailable" });
   });
 
   it("rejects oversized (>64KB) ingest payloads with 413 and JSON array payloads with 400", async () => {
@@ -1050,6 +1064,7 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
       INGEST_BEARER_TOKEN: "test-ingest-token",
     });
 
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const ingestNoAud = await verifyIngestAuth(
       new Request("https://ops.example.com/api/ingest/vps", {
         method: "POST",
@@ -1060,7 +1075,8 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
       }),
       env,
     );
-    expect(ingestNoAud).toEqual({ ok: false, status: 500, reason: "Missing Access Service Token audience" });
+    expect(ingestNoAud).toEqual({ ok: false, status: 500, error: "Unavailable" });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("INGEST_MISSING_AUD"));
 
     expect(await tryAcquireManualCronCooldown(db, 1001, 60)).toEqual({ allowed: true });
     expect(await tryAcquireManualCronCooldown(db, 1000, 60)).toEqual({ allowed: false, retryAfterSec: 60 });
@@ -1086,6 +1102,240 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
       makeEnv(db, { INGEST_BEARER_TOKEN: "test-ingest-token" }),
     );
     expect(streamRes.status).toBe(413);
+  });
+
+  it("enforces ALLOWED_EMAILS case-insensitively and returns generic 403/500 bodies without config leaks", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const jwk = await exportJWK(publicKey);
+    jwk.kid = "kid-allow";
+    jwk.alg = "RS256";
+    jwk.use = "sig";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 })),
+    );
+
+    const { db } = createMockDb();
+    const env = makeEnv(db, {
+      LOCAL_DEV_BYPASS: "false",
+      CF_ACCESS_TEAM_DOMAIN: "allow-team.cloudflareaccess.com",
+      CF_ACCESS_AUD: "user-aud",
+      ALLOWED_EMAILS: "Operator@Example.com, backup@example.com",
+    });
+
+    const allowedJwt = await new SignJWT({ email: "operator@example.com" })
+      .setProtectedHeader({ alg: "RS256", kid: "kid-allow" })
+      .setIssuer("https://allow-team.cloudflareaccess.com")
+      .setAudience("user-aud")
+      .setExpirationTime("5m")
+      .sign(privateKey);
+
+    const okRes = await worker.fetch(
+      new Request("https://ops.example.com/api/overview", {
+        headers: { "cf-access-jwt-assertion": allowedJwt },
+      }),
+      env,
+    );
+    expect(okRes.status).toBe(200);
+
+    const deniedJwt = await new SignJWT({ email: "intruder@evil.example" })
+      .setProtectedHeader({ alg: "RS256", kid: "kid-allow" })
+      .setIssuer("https://allow-team.cloudflareaccess.com")
+      .setAudience("user-aud")
+      .setExpirationTime("5m")
+      .sign(privateKey);
+
+    const deniedRes = await worker.fetch(
+      new Request("https://ops.example.com/api/overview", {
+        headers: { "cf-access-jwt-assertion": deniedJwt },
+      }),
+      env,
+    );
+    expect(deniedRes.status).toBe(403);
+    const deniedBody = await deniedRes.text();
+    expect(JSON.parse(deniedBody)).toEqual({ error: "Forbidden" });
+    expect(deniedBody).not.toMatch(/Access|Cloudflare|JWT|audience|Bearer|domain|email/i);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("USER_EMAIL_NOT_ALLOWED"));
+
+    const misconfiguredRes = await worker.fetch(
+      new Request("https://ops.example.com/api/overview", {
+        headers: { "cf-access-jwt-assertion": allowedJwt },
+      }),
+      makeEnv(db, { LOCAL_DEV_BYPASS: "false", CF_ACCESS_AUD: "" }),
+    );
+    expect(misconfiguredRes.status).toBe(500);
+    const misconfiguredBody = await misconfiguredRes.text();
+    expect(JSON.parse(misconfiguredBody)).toEqual({ error: "Unavailable" });
+    expect(misconfiguredBody).not.toMatch(/Access|Cloudflare|JWT|audience|Bearer|domain|configuration/i);
+  });
+
+  it("limits ingest node_id to HEARTBEAT_NODES_JSON keys plus PRIMARY_NODE_ID when set", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { db } = createMockDb();
+    const env = makeEnv(db, {
+      INGEST_BEARER_TOKEN: "test-ingest-token",
+      PRIMARY_NODE_ID: "vps",
+      HEARTBEAT_NODES_JSON: JSON.stringify({ "azure-fr": "Azure FR" }),
+    });
+
+    const allowedPrimary = await worker.fetch(
+      new Request("http://localhost/api/ingest/vps", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-ingest-token", "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "OK" }),
+      }),
+      env,
+    );
+    expect(allowedPrimary.status).toBe(202);
+
+    const allowedSecondary = await worker.fetch(
+      new Request("http://localhost/api/ingest/node", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-ingest-token", "Content-Type": "application/json" },
+        body: JSON.stringify({ node_id: "azure-fr", status: "OK" }),
+      }),
+      env,
+    );
+    expect(allowedSecondary.status).toBe(202);
+
+    const unknownNode = await worker.fetch(
+      new Request("http://localhost/api/ingest/node", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-ingest-token", "Content-Type": "application/json" },
+        body: JSON.stringify({ node_id: "rogue-node", status: "OK" }),
+      }),
+      env,
+    );
+    expect(unknownNode.status).toBe(403);
+    expect(await unknownNode.json()).toEqual({ error: "Forbidden" });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("UNKNOWN_NODE_ID"));
+  });
+
+  it("opens a warn incident 14 days before service token expiry and resolves when >14d or removed", async () => {
+    const { db, rows } = createMockDb();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("ok", { status: 200 })),
+    );
+
+    // 2027-01-05T00:00:00Z
+    const nowSec = Math.floor(Date.parse("2027-01-05T00:00:00Z") / 1000);
+    const envWithExpiring = makeEnv(db, {
+      PROBE_TARGETS_JSON: "[]",
+      SERVICE_TOKEN_EXPIRIES_JSON: JSON.stringify({
+        "azure-fr": "2027-01-15", // 10 days away -> warn
+        vps: "2027-03-01", // >14 days away -> healthy
+      }),
+    });
+
+    await runScheduledTasks(envWithExpiring, nowSec);
+    const openTokenIncidents = rows.incidents.filter((i) => i.source.startsWith("token-expiry:") && i.status === "open");
+    expect(openTokenIncidents).toHaveLength(1);
+    expect(openTokenIncidents[0].source).toBe("token-expiry:azure-fr");
+    expect(openTokenIncidents[0].severity).toBe("warn");
+
+    // Rotate azure-fr to >14 days away and remove vps -> resolves azure-fr incident
+    const envRotated = makeEnv(db, {
+      PROBE_TARGETS_JSON: "[]",
+      SERVICE_TOKEN_EXPIRIES_JSON: JSON.stringify({
+        "azure-fr": "2027-06-01",
+      }),
+    });
+    await runScheduledTasks(envRotated, nowSec + 300);
+    expect(rows.incidents.every((i) => i.status === "resolved")).toBe(true);
+
+    // Re-open, then remove entirely from SERVICE_TOKEN_EXPIRIES_JSON -> also resolves
+    await runScheduledTasks(envWithExpiring, nowSec + 600);
+    expect(rows.incidents.some((i) => i.source === "token-expiry:azure-fr" && i.status === "open")).toBe(true);
+
+    await runScheduledTasks(makeEnv(db, { PROBE_TARGETS_JSON: "[]" }), nowSec + 900);
+    expect(rows.incidents.every((i) => i.status === "resolved")).toBe(true);
+  });
+
+  it("preserves open token-expiry warnings on malformed JSON or unparseable entry dates", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { db, rows } = createMockDb();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("ok", { status: 200 })),
+    );
+
+    const nowSec = Math.floor(Date.parse("2027-01-05T00:00:00Z") / 1000);
+    await runScheduledTasks(
+      makeEnv(db, {
+        PROBE_TARGETS_JSON: "[]",
+        SERVICE_TOKEN_EXPIRIES_JSON: JSON.stringify({ "azure-fr": "2027-01-15" }),
+      }),
+      nowSec,
+    );
+    expect(rows.incidents.some((i) => i.source === "token-expiry:azure-fr" && i.status === "open")).toBe(true);
+
+    // Malformed JSON should preserve the open incident and log config_invalid
+    await runScheduledTasks(
+      makeEnv(db, {
+        PROBE_TARGETS_JSON: "[]",
+        SERVICE_TOKEN_EXPIRIES_JSON: "{not-valid-json",
+      }),
+      nowSec + 300,
+    );
+    expect(rows.incidents.some((i) => i.source === "token-expiry:azure-fr" && i.status === "open")).toBe(true);
+
+    // Non-object JSON (e.g., array) should also preserve the open incident
+    await runScheduledTasks(
+      makeEnv(db, {
+        PROBE_TARGETS_JSON: "[]",
+        SERVICE_TOKEN_EXPIRIES_JSON: "[]",
+      }),
+      nowSec + 600,
+    );
+    expect(rows.incidents.some((i) => i.source === "token-expiry:azure-fr" && i.status === "open")).toBe(true);
+
+    // Unparseable date for that entry should preserve the open incident
+    await runScheduledTasks(
+      makeEnv(db, {
+        PROBE_TARGETS_JSON: "[]",
+        SERVICE_TOKEN_EXPIRIES_JSON: JSON.stringify({ "azure-fr": "not-a-date" }),
+      }),
+      nowSec + 900,
+    );
+    expect(rows.incidents.some((i) => i.source === "token-expiry:azure-fr" && i.status === "open")).toBe(true);
+
+    const structuredLogs = warnSpy.mock.calls
+      .map((c) => String(c[0]))
+      .filter((s) => s.startsWith("{"))
+      .map((s) => JSON.parse(s) as { event: string; source: string; status: number; ms: number });
+    expect(structuredLogs).toContainEqual({ event: "config_invalid", source: "SERVICE_TOKEN_EXPIRIES_JSON", status: 0, ms: 0 });
+    expect(structuredLogs).toContainEqual({ event: "config_invalid", source: "token-expiry:azure-fr", status: 0, ms: 0 });
+    warnSpy.mockRestore();
+  });
+
+  it("emits structured JSON logs on sync and probe failures", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { db } = createMockDb();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("error", { status: 502 })),
+    );
+
+    const env = makeEnv(db, {
+      HEALTHCHECKS_API_KEY: "hc-key",
+      PROBE_TARGETS_JSON: JSON.stringify([{ id: "api", label: "api", url: "https://api.example.com/health" }]),
+    });
+
+    await runScheduledTasks(env, 1_700_000_000);
+    const structuredLogs = warnSpy.mock.calls
+      .map((c) => String(c[0]))
+      .filter((s) => s.startsWith("{"))
+      .map((s) => JSON.parse(s) as { event: string; source: string; status: number; ms: number });
+
+    expect(structuredLogs.some((l) => l.event === "sync_failed" && l.source === "healthchecks" && l.status === 502)).toBe(
+      true,
+    );
+    expect(structuredLogs.some((l) => l.event === "probe_failed" && l.source === "probe:api" && l.status === 502)).toBe(
+      true,
+    );
   });
 });
 

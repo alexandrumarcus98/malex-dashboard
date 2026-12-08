@@ -1,7 +1,7 @@
 import { getDbTables, getHistory, getIncidentsList, getOverview } from "./api";
 import { jsonResponse, verifyIngestAuth, verifyUserAccess } from "./auth";
 import { runScheduledTasks, tryAcquireManualCronCooldown } from "./cron";
-import { handleIngest } from "./ingest";
+import { handleIngest, parseAllowedNodeIds } from "./ingest";
 import type { Env } from "./types";
 
 function isSameOriginPost(request: Request, url: URL): boolean {
@@ -79,7 +79,7 @@ export default {
         }
         const auth = await verifyIngestAuth(request, env);
         if (!auth.ok) {
-          return jsonResponse({ error: auth.reason }, auth.status);
+          return jsonResponse({ error: auth.error }, auth.status);
         }
         const parsed = await parseJsonBody(request);
         if (!parsed.ok) {
@@ -87,9 +87,10 @@ export default {
         }
         const primaryNodeId = (env.PRIMARY_NODE_ID || "vps").trim() || "vps";
         const defaultNode = url.pathname.endsWith("/vps") ? primaryNodeId : "node";
-        const result = await handleIngest(env.DB, parsed.data, defaultNode, nowSec);
+        const allowedNodeIds = parseAllowedNodeIds(env.HEARTBEAT_NODES_JSON, primaryNodeId);
+        const result = await handleIngest(env.DB, parsed.data, defaultNode, nowSec, allowedNodeIds);
         if (!result.ok) {
-          return jsonResponse({ error: result.error }, 400);
+          return jsonResponse({ error: result.error }, result.status ?? 400);
         }
         return jsonResponse({ ok: true, nodeId: result.nodeId, status: result.status, recordedAt: nowSec }, 202);
       }
@@ -97,7 +98,7 @@ export default {
       if (url.pathname.startsWith("/api/")) {
         const user = await verifyUserAccess(request, env);
         if (!user.ok) {
-          return jsonResponse({ error: user.reason }, user.status);
+          return jsonResponse({ error: user.error }, user.status);
         }
 
         if (url.pathname === "/api/overview" && request.method === "GET") {
@@ -130,7 +131,8 @@ export default {
 
         if (url.pathname === "/api/cron/run" && request.method === "POST") {
           if (!isSameOriginPost(request, url)) {
-            return jsonResponse({ error: "Cross-origin request rejected" }, 403);
+            console.warn("auth_denied code=CSRF_ORIGIN_MISMATCH");
+            return jsonResponse({ error: "Forbidden" }, 403);
           }
           const cooldown = await tryAcquireManualCronCooldown(env.DB, nowSec);
           if (!cooldown.allowed) {

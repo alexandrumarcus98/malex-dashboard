@@ -26,7 +26,7 @@ flowchart LR
 
 1. Copy `wrangler.example.jsonc` to `wrangler.jsonc` (gitignored) and fill in your domain, D1 `database_id`, and `CF_ACCESS_TEAM_DOMAIN`.
 2. Set secrets via `wrangler secret put`: `CF_ACCESS_AUD`, `CF_INGEST_ACCESS_AUD`, `INGEST_BEARER_TOKEN`, and optionally `HEALTHCHECKS_API_KEY`, `CF_ANALYTICS_TOKEN`.
-3. Optionally configure `DASHBOARD_NAME`, `PRIMARY_NODE_ID`, `PROBE_TARGETS_JSON`, `DASHBOARD_LINKS_JSON`, `HEARTBEAT_NODES_JSON`, `AUX_CONTAINERS_LABEL`, and `BACKUP_LABELS_JSON` in `wrangler.jsonc` `vars`.
+3. Optionally configure `ALLOWED_EMAILS` (comma-separated allowlist for user JWT emails, case-insensitive), `SERVICE_TOKEN_EXPIRIES_JSON` (e.g. `{"vps":"2027-03-01"}` — opens a `warn` incident 14 days before expiry), `DASHBOARD_NAME`, `PRIMARY_NODE_ID`, `PROBE_TARGETS_JSON`, `DASHBOARD_LINKS_JSON`, `HEARTBEAT_NODES_JSON`, `AUX_CONTAINERS_LABEL`, and `BACKUP_LABELS_JSON` in `wrangler.jsonc` `vars`.
 
 ## Commands
 

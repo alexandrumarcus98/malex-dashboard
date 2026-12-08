@@ -125,6 +125,19 @@ export async function runEdgeProbes(
   }
   const results = await Promise.all(targets.map((t) => probeOne(t, nowSec)));
 
+  for (const r of results) {
+    if (!r.ok) {
+      console.warn(
+        JSON.stringify({
+          event: "probe_failed",
+          source: `probe:${r.target}`,
+          status: r.statusCode,
+          ms: r.latencyMs,
+        }),
+      );
+    }
+  }
+
   const stmt = db.prepare(
     "INSERT INTO probe_samples (target, ok, status_code, latency_ms, detail_json, error, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
   );

@@ -12,6 +12,8 @@ export interface Env {
   HEALTHCHECKS_API_KEY?: string;
   CF_ANALYTICS_TOKEN?: string;
   LOCAL_DEV_BYPASS?: string;
+  ALLOWED_EMAILS?: string;
+  SERVICE_TOKEN_EXPIRIES_JSON?: string;
   DASHBOARD_NAME?: string;
   PRIMARY_NODE_ID?: string;
   PROBE_TARGETS_JSON?: string;
