@@ -23,6 +23,7 @@ interface IsolateCacheEntry {
 }
 
 const isolateCache = new Map<string, IsolateCacheEntry>();
+let isolateCacheGeneration = 0;
 
 function readIsolateCache(key: string, nowSec: number, ttlSec: number): Record<string, unknown> | null {
   const entry = isolateCache.get(key);
@@ -36,7 +37,14 @@ function readIsolateCache(key: string, nowSec: number, ttlSec: number): Record<s
   return null;
 }
 
+function writeIsolateCache(key: string, value: Record<string, unknown>, updatedAt: number, expectedGen: number): void {
+  if (expectedGen === isolateCacheGeneration) {
+    isolateCache.set(key, { value, updatedAt });
+  }
+}
+
 export function clearIsolateCaches(): void {
+  isolateCacheGeneration += 1;
   isolateCache.clear();
 }
 
@@ -187,6 +195,7 @@ export async function getOverview(
   nowSec: number,
   readFromPrimary = false,
 ): Promise<Record<string, unknown>> {
+  const cacheGen = isolateCacheGeneration;
   const isolateHit = readFromPrimary ? null : readIsolateCache(OVERVIEW_CACHE_KEY, nowSec, OVERVIEW_CACHE_TTL_SEC);
   if (isolateHit) {
     return { ...isolateHit, userEmail };
@@ -194,7 +203,7 @@ export async function getOverview(
   const readDb = readFromPrimary ? env.DB : getReadDb(env.DB);
   const cachedOverview = await readCache<Record<string, unknown>>(readDb, OVERVIEW_CACHE_KEY);
   if (cachedOverview && nowSec >= cachedOverview.updatedAt && nowSec - cachedOverview.updatedAt < OVERVIEW_CACHE_TTL_SEC) {
-    isolateCache.set(OVERVIEW_CACHE_KEY, { value: cachedOverview.value, updatedAt: cachedOverview.updatedAt });
+    writeIsolateCache(OVERVIEW_CACHE_KEY, cachedOverview.value, cachedOverview.updatedAt, cacheGen);
     return { ...cachedOverview.value, userEmail };
   }
 
@@ -333,7 +342,7 @@ export async function getOverview(
     auxRunning: r.aux_running,
     auxTotal: r.aux_total,
     ports: safeJsonParse(r.ports_json, []),
-    summary: r.resolved_summary ?? r.summary,
+    summary: (r.resolved_summary ?? r.summary) || null,
     createdAt: r.created_at,
   }));
 
@@ -368,7 +377,7 @@ export async function getOverview(
     incidents,
   };
   await writeCache(env.DB, OVERVIEW_CACHE_KEY, cachedPayload, nowSec);
-  isolateCache.set(OVERVIEW_CACHE_KEY, { value: cachedPayload, updatedAt: nowSec });
+  writeIsolateCache(OVERVIEW_CACHE_KEY, cachedPayload, nowSec, cacheGen);
   return { ...cachedPayload, userEmail };
 }
 
@@ -380,6 +389,7 @@ export async function getHistory(
   includeProbes = false,
   primaryNodeId = "vps",
 ): Promise<Record<string, unknown>> {
+  const cacheGen = isolateCacheGeneration;
   if (range === "7d" && !includeProbes) {
     const isolateHit = readIsolateCache(HISTORY_7D_CACHE_KEY, nowSec, HISTORY_7D_CACHE_TTL_SEC);
     if (isolateHit) {
@@ -390,7 +400,7 @@ export async function getHistory(
   if (range === "7d" && !includeProbes) {
     const cachedHist = await readCache<Record<string, unknown>>(readDb, HISTORY_7D_CACHE_KEY);
     if (cachedHist && nowSec >= cachedHist.updatedAt && nowSec - cachedHist.updatedAt < HISTORY_7D_CACHE_TTL_SEC) {
-      isolateCache.set(HISTORY_7D_CACHE_KEY, { value: cachedHist.value, updatedAt: cachedHist.updatedAt });
+      writeIsolateCache(HISTORY_7D_CACHE_KEY, cachedHist.value, cachedHist.updatedAt, cacheGen);
       return cachedHist.value;
     }
   }
@@ -490,7 +500,7 @@ export async function getHistory(
   };
   if (range === "7d" && !includeProbes) {
     await writeCache(db, HISTORY_7D_CACHE_KEY, historyPayload, nowSec);
-    isolateCache.set(HISTORY_7D_CACHE_KEY, { value: historyPayload, updatedAt: nowSec });
+    writeIsolateCache(HISTORY_7D_CACHE_KEY, historyPayload, nowSec, cacheGen);
   }
   return historyPayload;
 }

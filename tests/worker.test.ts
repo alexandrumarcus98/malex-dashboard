@@ -273,9 +273,24 @@ function createMockDb() {
         executedSql.push(sql);
         const normSql = sql.replace(/\s+/g, " ").trim();
         if (normSql.startsWith("INSERT INTO vps_snapshots")) {
+          const nodeId = bound[0] as string;
+          let summaryValue: string | null;
+          let createdAtValue: number;
+          if (normSql.includes("SELECT ?,")) {
+            const rawSummary = bound[15] as string | null;
+            const summaryOrEmpty = bound[18] as string;
+            const prev = rows.vps_snapshots
+              .filter((r) => r.node_id === nodeId && r.summary !== null)
+              .sort((a, b) => b.created_at - a.created_at || b.id - a.id)[0];
+            summaryValue = rawSummary !== null && prev?.summary === rawSummary ? null : summaryOrEmpty;
+            createdAtValue = bound[19] as number;
+          } else {
+            summaryValue = bound[15] as string | null;
+            createdAtValue = bound[16] as number;
+          }
           rows.vps_snapshots.push({
             id: nextSnapshotId++,
-            node_id: bound[0] as string,
+            node_id: nodeId,
             hostname: bound[1] as string | null,
             status: bound[2] as string,
             disk_pct: bound[3] as number | null,
@@ -290,8 +305,8 @@ function createMockDb() {
             aux_running: bound[12] as number | null,
             aux_total: bound[13] as number | null,
             ports_json: bound[14] as string | null,
-            summary: bound[15] as string | null,
-            created_at: bound[16] as number,
+            summary: summaryValue,
+            created_at: createdAtValue,
           });
         } else if (sql.startsWith("INSERT INTO probe_samples")) {
           rows.probe_samples.push({
@@ -850,7 +865,7 @@ describe("getOverview & getHistory", () => {
     expect(withSessionSpy).not.toHaveBeenCalled();
   });
 
-  it("stores NULL summary when unchanged from previous node snapshot and falls back on overview read", async () => {
+  it("stores NULL summary when unchanged from previous node snapshot and distinguishes absent summary", async () => {
     const { db, rows } = createMockDb();
     const env = makeEnv(db);
 
@@ -863,6 +878,55 @@ describe("getOverview & getHistory", () => {
 
     const ov = (await getOverview(env, "alice@example.com", 30_310)) as { vps: { summary: string | null } };
     expect(ov.vps.summary).toBe("all green");
+
+    // Absent summary (null) must not fall back to the previous non-null summary
+    await handleIngest(db, { node_id: "vps", status: "OK" }, "vps", 30_600);
+    expect(rows.vps_snapshots[2].summary).toBe("");
+    const ovAbsent = (await getOverview(env, "alice@example.com", 30_610)) as { vps: { summary: string | null } };
+    expect(ovAbsent.vps.summary).toBeNull();
+  });
+
+  it("does not repopulate isolateCache when invalidateDashboardCaches runs mid-flight", async () => {
+    const { db, executedSql } = createMockDb();
+    const env = makeEnv(db);
+
+    await writeCache(db, "overview_snapshot", { overallStatus: "OK", staleMarker: true }, 40_000);
+
+    // Simulate invalidation happening while readCache is in flight
+    const origPrepare = db.prepare.bind(db);
+    let invalidated = false;
+    db.prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      if (sql.includes("FROM cache_kv WHERE key = ?") && !invalidated) {
+        invalidated = true;
+        const origFirst = stmt.first.bind(stmt);
+        return {
+          ...stmt,
+          bind(...args: unknown[]) {
+            const boundStmt = stmt.bind(...args);
+            const origBoundFirst = boundStmt.first.bind(boundStmt);
+            return {
+              ...boundStmt,
+              async first<T>() {
+                const res = await origBoundFirst<T>();
+                clearIsolateCaches();
+                return res;
+              },
+            };
+          },
+          first: origFirst,
+        };
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const first = (await getOverview(env, "alice@example.com", 40_010)) as { staleMarker?: boolean };
+    expect(first.staleMarker).toBe(true);
+
+    // Next call must NOT hit isolateCache (must query D1 again)
+    executedSql.length = 0;
+    await getOverview(env, "alice@example.com", 40_020);
+    expect(executedSql.length).toBeGreaterThan(0);
   });
 });
 
