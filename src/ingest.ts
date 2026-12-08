@@ -123,6 +123,8 @@ export async function handleIngest(
   const containers = sanitizeContainers(body.containers);
   const ports = sanitizePorts(body.ports);
   const summary = typeof body.summary === "string" ? body.summary.slice(0, 4096) : null;
+  // Store "" when summary is omitted/null so NULL strictly means "unchanged from previous non-null summary".
+  const summaryOrEmpty = summary ?? "";
 
   await db
     .prepare(
@@ -130,7 +132,17 @@ export async function handleIngest(
         node_id, hostname, status, disk_pct, mem_avail_mb, mem_total_mb, swap_used_pct, swap_used_mb,
         backup_primary_age_h, backup_app_age_h, backup_sync_age_h, containers_json, aux_running,
         aux_total, ports_json, summary, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        CASE
+          WHEN ? IS NOT NULL AND ? = (
+            SELECT summary FROM vps_snapshots
+            WHERE node_id = ? AND summary IS NOT NULL
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+          ) THEN NULL
+          ELSE ?
+        END,
+        ?`,
     )
     .bind(
       nodeId,
@@ -149,6 +161,9 @@ export async function handleIngest(
       auxTotal !== null ? Math.round(auxTotal) : null,
       JSON.stringify(ports),
       summary,
+      summary,
+      nodeId,
+      summaryOrEmpty,
       nowSec,
     )
     .run();

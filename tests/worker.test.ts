@@ -1,6 +1,6 @@
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getHistory, getOverview } from "../src/api";
+import { clearIsolateCaches, getDbTables, getHistory, getIncidentsList, getOverview, invalidateDashboardCaches } from "../src/api";
 import { jsonResponse, timingSafeSecretEqual, verifyIngestAuth, verifyUserAccess } from "../src/auth";
 import { runScheduledTasks, tryAcquireManualCronCooldown } from "../src/cron";
 import { readCache, syncCfAnalytics, writeCache } from "../src/external";
@@ -87,6 +87,13 @@ function createMockDb() {
       },
       async first<T>() {
         executedSql.push(sql);
+        if (sql.includes("SELECT summary FROM vps_snapshots WHERE node_id = ? AND summary IS NOT NULL")) {
+          const nodeId = bound[0] as string;
+          const match = rows.vps_snapshots
+            .filter((r) => r.node_id === nodeId && r.summary !== null)
+            .sort((a, b) => b.created_at - a.created_at || b.id - a.id)[0];
+          return (match ? { summary: match.summary } : null) as T | null;
+        }
         if (sql.includes("FROM incidents") && sql.includes("status = 'open'")) {
           const source = bound[0] as string;
           const matches = rows.incidents
@@ -131,12 +138,22 @@ function createMockDb() {
               byNode.set(row.node_id, row);
             }
           }
-          const ordered = [...byNode.values()].sort((a, b) => {
-            const aRank = a.node_id === primaryNodeId ? 0 : 1;
-            const bRank = b.node_id === primaryNodeId ? 0 : 1;
-            if (aRank !== bRank) return aRank - bRank;
-            return a.node_id.localeCompare(b.node_id);
-          });
+          const ordered = [...byNode.values()]
+            .sort((a, b) => {
+              const aRank = a.node_id === primaryNodeId ? 0 : 1;
+              const bRank = b.node_id === primaryNodeId ? 0 : 1;
+              if (aRank !== bRank) return aRank - bRank;
+              return a.node_id.localeCompare(b.node_id);
+            })
+            .map((row) => {
+              if (row.summary !== null) {
+                return { ...row, resolved_summary: row.summary };
+              }
+              const lastNonNull = rows.vps_snapshots
+                .filter((s) => s.node_id === row.node_id && s.summary !== null)
+                .sort((a, b) => b.created_at - a.created_at || b.id - a.id)[0];
+              return { ...row, resolved_summary: lastNonNull?.summary ?? null };
+            });
           return { results: ordered as T[] };
         }
         if (sql.includes("GROUP BY target")) {
@@ -183,9 +200,32 @@ function createMockDb() {
             .slice(0, 300);
           return { results: results as T[] };
         }
+        if (sql.includes("FROM probe_samples") && sql.includes("GROUP BY bucket_t, target")) {
+          const since = bound[0] as number;
+          const buckets = new Map<string, { bucket_t: number; target: string; total: number; okSum: number; msSum: number }>();
+          for (const r of rows.probe_samples) {
+            if (r.checked_at < since) continue;
+            const bucketT = Math.floor(r.checked_at / 3600) * 3600;
+            const key = `${bucketT}:${r.target}`;
+            const cur = buckets.get(key) ?? { bucket_t: bucketT, target: r.target, total: 0, okSum: 0, msSum: 0 };
+            cur.total += 1;
+            cur.okSum += r.ok;
+            cur.msSum += r.latency_ms;
+            buckets.set(key, cur);
+          }
+          const results = [...buckets.values()]
+            .sort((a, b) => a.bucket_t - b.bucket_t || a.target.localeCompare(b.target))
+            .map((b) => ({
+              bucket_t: b.bucket_t,
+              target: b.target,
+              avg_ms: Math.round(b.msSum / b.total),
+              ok_ratio: Number((b.okSum / b.total).toFixed(4)),
+            }));
+          return { results: results as T[] };
+        }
         if (sql.includes("FROM probe_samples") && sql.includes("ORDER BY checked_at DESC, id DESC")) {
           const since = bound[0] as number;
-          const limit = bound[1] as number;
+          const limit = (bound[1] as number | undefined) ?? 1500;
           const results = rows.probe_samples
             .filter((p) => p.checked_at >= since)
             .sort((a, b) => b.checked_at - a.checked_at || b.id - a.id)
@@ -233,9 +273,24 @@ function createMockDb() {
         executedSql.push(sql);
         const normSql = sql.replace(/\s+/g, " ").trim();
         if (normSql.startsWith("INSERT INTO vps_snapshots")) {
+          const nodeId = bound[0] as string;
+          let summaryValue: string | null;
+          let createdAtValue: number;
+          if (normSql.includes("SELECT ?,")) {
+            const rawSummary = bound[15] as string | null;
+            const summaryOrEmpty = bound[18] as string;
+            const prev = rows.vps_snapshots
+              .filter((r) => r.node_id === nodeId && r.summary !== null)
+              .sort((a, b) => b.created_at - a.created_at || b.id - a.id)[0];
+            summaryValue = rawSummary !== null && prev?.summary === rawSummary ? null : summaryOrEmpty;
+            createdAtValue = bound[19] as number;
+          } else {
+            summaryValue = bound[15] as string | null;
+            createdAtValue = bound[16] as number;
+          }
           rows.vps_snapshots.push({
             id: nextSnapshotId++,
-            node_id: bound[0] as string,
+            node_id: nodeId,
             hostname: bound[1] as string | null,
             status: bound[2] as string,
             disk_pct: bound[3] as number | null,
@@ -250,8 +305,8 @@ function createMockDb() {
             aux_running: bound[12] as number | null,
             aux_total: bound[13] as number | null,
             ports_json: bound[14] as string | null,
-            summary: bound[15] as string | null,
-            created_at: bound[16] as number,
+            summary: summaryValue,
+            created_at: createdAtValue,
           });
         } else if (sql.startsWith("INSERT INTO probe_samples")) {
           rows.probe_samples.push({
@@ -450,6 +505,7 @@ function makeEnv(db: D1Database, overrides: Partial<Env> = {}): Env {
 }
 
 afterEach(() => {
+  clearIsolateCaches();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -733,12 +789,20 @@ describe("getOverview & getHistory", () => {
     }
 
     const full7d = await getHistory(db, "7d", nowSec, true);
-    const probeSeries = full7d.probeSeries as Array<{ t: number }>;
+    const probeSeries = full7d.probeSeries as Array<{ t: number; ok: boolean; okRatio?: number; ms: number }>;
     const vpsSeries = full7d.vpsSeries as Array<{ t: number; memAvailMb: number }>;
 
-    expect(probeSeries).toHaveLength(3000);
-    expect(probeSeries[0].t).toBe(since7d);
-    expect(probeSeries[probeSeries.length - 1].t).toBe(since7d + 2999 * 200);
+    // 3000 samples * 200s = 600,000s (~167 hourly buckets), downsampled in SQL instead of returning 3000 raw rows
+    expect(probeSeries.length).toBeLessThanOrEqual(168);
+    expect(probeSeries.length).toBeGreaterThan(150);
+    expect(probeSeries[0].t % 3600).toBe(0);
+    expect(probeSeries[0].okRatio).toBe(1);
+    expect(probeSeries[probeSeries.length - 1].t).toBeGreaterThanOrEqual(probeSeries[0].t);
+
+    // 24h range stays raw
+    const raw24h = await getHistory(db, "24h", nowSec, true);
+    const raw24hProbes = raw24h.probeSeries as Array<{ t: number }>;
+    expect(raw24hProbes.length).toBeGreaterThan(400);
 
     // vpsSeries capped at 720 newest points, ordered chronologically
     expect(vpsSeries).toHaveLength(720);
@@ -749,6 +813,120 @@ describe("getOverview & getHistory", () => {
     const noProbes = await getHistory(db, "7d", nowSec, false);
     expect(noProbes.probeSeries).toEqual([]);
     expect(executedSql.some((s) => s.includes("probe_samples"))).toBe(false);
+
+    // Default /api/history omits probes unless includeProbes=1
+    const env = makeEnv(db, { LOCAL_DEV_BYPASS: "true" });
+    const defaultHistRes = await worker.fetch(new Request("http://localhost/api/history?range=24h"), env);
+    const defaultHist = (await defaultHistRes.json()) as { probeSeries: unknown[] };
+    expect(defaultHist.probeSeries).toEqual([]);
+  });
+
+  it("serves warm overview and 7d history from in-isolate cache without D1 reads, merges userEmail per request, and clears on invalidation", async () => {
+    const { db, executedSql } = createMockDb();
+    const env = makeEnv(db);
+
+    const first = await getOverview(env, "alice@example.com", 10_000);
+    expect(first.userEmail).toBe("alice@example.com");
+    expect(executedSql.length).toBeGreaterThan(0);
+
+    executedSql.length = 0;
+    const second = await getOverview(env, "bob@example.com", 10_010);
+    expect(second.userEmail).toBe("bob@example.com");
+    expect(executedSql).toEqual([]);
+
+    const hist1 = await getHistory(db, "7d", 10_000, false);
+    expect(hist1.range).toBe("7d");
+    executedSql.length = 0;
+    const hist2 = await getHistory(db, "7d", 10_020, false);
+    expect(hist2.range).toBe("7d");
+    expect(executedSql).toEqual([]);
+
+    await invalidateDashboardCaches(db);
+    executedSql.length = 0;
+    await getOverview(env, "alice@example.com", 10_030);
+    expect(executedSql.length).toBeGreaterThan(0);
+  });
+
+  it("uses D1 withSession('first-unconstrained') for read-only queries and primary for post-cron reads", async () => {
+    const { db } = createMockDb();
+    const withSessionSpy = vi.fn(() => db as unknown as D1DatabaseSession);
+    (db as unknown as { withSession: typeof withSessionSpy }).withSession = withSessionSpy;
+    const env = makeEnv(db);
+
+    await getOverview(env, "alice@example.com", 20_000);
+    await getHistory(db, "24h", 20_000, false);
+    await getDbTables(db, null, 10);
+    await getIncidentsList(db, "all", 10);
+    expect(withSessionSpy).toHaveBeenCalledTimes(4);
+    expect(withSessionSpy).toHaveBeenCalledWith("first-unconstrained");
+
+    withSessionSpy.mockClear();
+    await getOverview(env, "alice@example.com", 20_001, true);
+    expect(withSessionSpy).not.toHaveBeenCalled();
+  });
+
+  it("stores NULL summary when unchanged from previous node snapshot and distinguishes absent summary", async () => {
+    const { db, rows } = createMockDb();
+    const env = makeEnv(db);
+
+    await handleIngest(db, { node_id: "vps", status: "OK", summary: "all green" }, "vps", 30_000);
+    await handleIngest(db, { node_id: "vps", status: "OK", summary: "all green" }, "vps", 30_300);
+
+    expect(rows.vps_snapshots).toHaveLength(2);
+    expect(rows.vps_snapshots[0].summary).toBe("all green");
+    expect(rows.vps_snapshots[1].summary).toBeNull();
+
+    const ov = (await getOverview(env, "alice@example.com", 30_310)) as { vps: { summary: string | null } };
+    expect(ov.vps.summary).toBe("all green");
+
+    // Absent summary (null) must not fall back to the previous non-null summary
+    await handleIngest(db, { node_id: "vps", status: "OK" }, "vps", 30_600);
+    expect(rows.vps_snapshots[2].summary).toBe("");
+    const ovAbsent = (await getOverview(env, "alice@example.com", 30_610)) as { vps: { summary: string | null } };
+    expect(ovAbsent.vps.summary).toBeNull();
+  });
+
+  it("does not repopulate isolateCache when invalidateDashboardCaches runs mid-flight", async () => {
+    const { db, executedSql } = createMockDb();
+    const env = makeEnv(db);
+
+    await writeCache(db, "overview_snapshot", { overallStatus: "OK", staleMarker: true }, 40_000);
+
+    // Simulate invalidation happening while readCache is in flight
+    const origPrepare = db.prepare.bind(db);
+    let invalidated = false;
+    db.prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      if (sql.includes("FROM cache_kv WHERE key = ?") && !invalidated) {
+        invalidated = true;
+        const origFirst = stmt.first.bind(stmt);
+        return {
+          ...stmt,
+          bind(...args: unknown[]) {
+            const boundStmt = stmt.bind(...args);
+            const origBoundFirst = boundStmt.first.bind(boundStmt);
+            return {
+              ...boundStmt,
+              async first<T>() {
+                const res = await origBoundFirst<T>();
+                clearIsolateCaches();
+                return res;
+              },
+            };
+          },
+          first: origFirst,
+        };
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    const first = (await getOverview(env, "alice@example.com", 40_010)) as { staleMarker?: boolean };
+    expect(first.staleMarker).toBe(true);
+
+    // Next call must NOT hit isolateCache (must query D1 again)
+    executedSql.length = 0;
+    await getOverview(env, "alice@example.com", 40_020);
+    expect(executedSql.length).toBeGreaterThan(0);
   });
 });
 

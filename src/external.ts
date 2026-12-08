@@ -10,7 +10,10 @@ export async function writeCache(db: D1Database, key: string, value: unknown, no
     .run();
 }
 
-export async function readCache<T>(db: D1Database, key: string): Promise<{ value: T; updatedAt: number } | null> {
+export async function readCache<T>(
+  db: D1Database | D1DatabaseSession,
+  key: string,
+): Promise<{ value: T; updatedAt: number } | null> {
   const row = await db
     .prepare("SELECT value_json, updated_at FROM cache_kv WHERE key = ?")
     .bind(key)
