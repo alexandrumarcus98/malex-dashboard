@@ -1180,6 +1180,35 @@ describe("Incident debounce, batching & migration", () => {
     expect(rows.incident_state).toHaveLength(3);
   });
 
+  it("deduplicates duplicate sources in a single syncIncidentStates batch", async () => {
+    const { db, rows } = createMockDb();
+
+    // Two failed items for the same probe in one batch must only count once (stays closed after 1st batch).
+    await syncIncidentStates(
+      db,
+      [
+        { source: "probe:dup", kind: "probe", isHealthy: false, severity: "warn", title: "dup warn", detail: "502" },
+        { source: "probe:dup", kind: "probe", isHealthy: false, severity: "critical", title: "dup down", detail: "503" },
+      ],
+      6000,
+    );
+    expect(rows.incident_state.find((s) => s.source === "probe:dup")?.consecutive_bad).toBe(1);
+    expect(rows.incidents).toHaveLength(0);
+
+    // Mixed healthy + unhealthy for the same source in one batch prefers unhealthy, opening on the 2nd batch.
+    await syncIncidentStates(
+      db,
+      [
+        { source: "probe:dup", kind: "probe", isHealthy: true, severity: "critical", title: "dup ok", detail: null },
+        { source: "probe:dup", kind: "probe", isHealthy: false, severity: "critical", title: "dup down", detail: "503" },
+      ],
+      6300,
+    );
+    expect(rows.incident_state.find((s) => s.source === "probe:dup")?.consecutive_bad).toBe(2);
+    expect(rows.incidents).toHaveLength(1);
+    expect(rows.incidents[0].severity).toBe("critical");
+  });
+
   it("uses 1/1 heartbeat thresholds even when node_id is 'probe' or 'watchdog' (with or without kind)", async () => {
     expect(getIncidentDebouncePolicy("probe:heartbeat", "heartbeat")).toEqual({
       openAfter: 1,
