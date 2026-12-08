@@ -5,7 +5,10 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "build": "node scripts/build-assets.mjs",
+    "predev": "pnpm build",
     "dev": "wrangler dev",
+    "predeploy": "pnpm build",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
