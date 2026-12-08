@@ -10,7 +10,7 @@
     "dev": "wrangler dev",
     "predeploy": "pnpm build",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.public.json --noEmit",
     "lint": "biome check src tests public scripts azure-probe/src",
     "lint:fix": "biome check --write src tests public scripts azure-probe/src",
     "test": "vitest run",
