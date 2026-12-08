@@ -29,8 +29,14 @@ const DEFAULT_CONFIG = {
 function getConfig(ov) {
   const c = ov?.config || {};
   return {
-    dashboardName: typeof c.dashboardName === "string" && c.dashboardName.trim() ? c.dashboardName.trim() : DEFAULT_CONFIG.dashboardName,
-    primaryNodeId: typeof c.primaryNodeId === "string" && c.primaryNodeId.trim() ? c.primaryNodeId.trim() : DEFAULT_CONFIG.primaryNodeId,
+    dashboardName:
+      typeof c.dashboardName === "string" && c.dashboardName.trim()
+        ? c.dashboardName.trim()
+        : DEFAULT_CONFIG.dashboardName,
+    primaryNodeId:
+      typeof c.primaryNodeId === "string" && c.primaryNodeId.trim()
+        ? c.primaryNodeId.trim()
+        : DEFAULT_CONFIG.primaryNodeId,
     auxContainersLabel:
       typeof c.auxContainersLabel === "string" && c.auxContainersLabel.trim()
         ? c.auxContainersLabel.trim()
@@ -255,8 +261,20 @@ function collectIssues(ov) {
 
   const hcChecks = ov.healthchecks?.checks || [];
   const hcWarned = (label) => {
-    const token = String(label ?? "").trim().toLowerCase().split(/\s+/)[0];
-    return Boolean(token) && hcChecks.some((c) => tone(c.status) !== "ok" && String(c.name ?? "").toLowerCase().includes(token));
+    const token = String(label ?? "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)[0];
+    return (
+      Boolean(token) &&
+      hcChecks.some(
+        (c) =>
+          tone(c.status) !== "ok" &&
+          String(c.name ?? "")
+            .toLowerCase()
+            .includes(token),
+      )
+    );
   };
 
   const v = ov.vps;
@@ -288,14 +306,26 @@ function collectIssues(ov) {
         out.push({ t: "fail", text: `Tunnel port ${p.port} (${p.label}) closed`, href: "#vps" });
       }
     }
-    if (v.backupPrimaryAgeH != null && v.backupPrimaryAgeH > THRESHOLDS.backupPrimaryWarnH && !hcWarned(cfg.backupLabels.primary)) {
-      out.push({ t: "warn", text: `${cfg.backupLabels.primary} is ${fmtAgeMin(v.backupPrimaryAgeH * 60)}`, href: "#backups" });
+    if (
+      v.backupPrimaryAgeH != null &&
+      v.backupPrimaryAgeH > THRESHOLDS.backupPrimaryWarnH &&
+      !hcWarned(cfg.backupLabels.primary)
+    ) {
+      out.push({
+        t: "warn",
+        text: `${cfg.backupLabels.primary} is ${fmtAgeMin(v.backupPrimaryAgeH * 60)}`,
+        href: "#backups",
+      });
     }
     if (v.backupAppAgeH != null && v.backupAppAgeH > THRESHOLDS.backupAppWarnH && !hcWarned(cfg.backupLabels.app)) {
       out.push({ t: "warn", text: `${cfg.backupLabels.app} is ${fmtAgeMin(v.backupAppAgeH * 60)}`, href: "#backups" });
     }
     if (v.backupSyncAgeH != null && v.backupSyncAgeH > THRESHOLDS.backupSyncWarnH && !hcWarned(cfg.backupLabels.sync)) {
-      out.push({ t: "warn", text: `${cfg.backupLabels.sync} is ${fmtAgeMin(v.backupSyncAgeH * 60)}`, href: "#backups" });
+      out.push({
+        t: "warn",
+        text: `${cfg.backupLabels.sync} is ${fmtAgeMin(v.backupSyncAgeH * 60)}`,
+        href: "#backups",
+      });
     }
     // The specific checks above explain a WARN, but they must never hide a FAIL:
     // only skip the generic line when they are at least as severe as the watchdog.
@@ -345,7 +375,7 @@ function renderChrome(ov) {
   const linksEl = document.getElementById("ext-links");
   if (linksEl) {
     linksEl.innerHTML = cfg.links
-      .filter((l) => l && l.label && isSafeHttpUrl(l.url))
+      .filter((l) => l?.label && isSafeHttpUrl(l.url))
       .map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)}</a>`)
       .join("");
   }
@@ -356,17 +386,16 @@ function renderStatus(ov, issues) {
   const title = document.getElementById("status-title");
   title.className = worst === "ok" ? "" : worst;
   title.textContent =
-    worst === "ok" ? "All systems OK" : issues.length === 1 ? "1 thing needs attention" : `${issues.length} things need attention`;
+    worst === "ok"
+      ? "All systems OK"
+      : issues.length === 1
+        ? "1 thing needs attention"
+        : `${issues.length} things need attention`;
   document.getElementById("overall-dot").className = `dot ${worst}`;
 
   const probes = ov.probes || [];
   const up = probes.filter((p) => p.latest?.ok).length;
-  const lastBackupH = ov.vps
-    ? Math.min(
-        ov.vps.backupPrimaryAgeH ?? Infinity,
-        ov.vps.backupAppAgeH ?? Infinity,
-      )
-    : null;
+  const lastBackupH = ov.vps ? Math.min(ov.vps.backupPrimaryAgeH ?? Infinity, ov.vps.backupAppAgeH ?? Infinity) : null;
   const open = (ov.incidents || []).filter((i) => i.status === "open").length;
   const facts = [
     `${up}/${probes.length} endpoints up`,
@@ -378,13 +407,17 @@ function renderStatus(ov, issues) {
 
   document.getElementById("user-email").textContent = ov.userEmail || "Access verified";
   const updatedTs = ov.generatedAt || state.updatedAt || nowSec();
-  document.getElementById("last-updated").textContent = `updated ${fmtAgeMin(Math.max(0, (nowSec() - updatedTs) / 60))}`;
+  document.getElementById("last-updated").textContent =
+    `updated ${fmtAgeMin(Math.max(0, (nowSec() - updatedTs) / 60))}`;
 
   const box = document.getElementById("attention");
   box.hidden = issues.length === 0;
   box.className = `attention${worst === "fail" ? " fail" : ""}`;
   document.getElementById("attention-list").innerHTML = issues
-    .map((i) => `<li><a href="${esc(i.href)}"><span class="dot ${esc(i.t)}"></span><span>${esc(i.text)}</span><span class="go">View</span></a></li>`)
+    .map(
+      (i) =>
+        `<li><a href="${esc(i.href)}"><span class="dot ${esc(i.t)}"></span><span>${esc(i.text)}</span><span class="go">View</span></a></li>`,
+    )
     .join("");
 }
 
@@ -468,11 +501,15 @@ function renderVps(ov, hist) {
   note.textContent = `${v.hostname || v.nodeId || "host"} · ${v.stale ? "stale, " : ""}${fmtAgeMin(v.ageMinutes)}`;
 
   const diskT =
-    v.diskPct == null ? "muted" : v.diskPct >= THRESHOLDS.diskFail ? "fail" : v.diskPct >= THRESHOLDS.diskWarn ? "warn" : "ok";
+    v.diskPct == null
+      ? "muted"
+      : v.diskPct >= THRESHOLDS.diskFail
+        ? "fail"
+        : v.diskPct >= THRESHOLDS.diskWarn
+          ? "warn"
+          : "ok";
   const memUsedPct =
-    v.memAvailMb != null && v.memTotalMb
-      ? Math.round(((v.memTotalMb - v.memAvailMb) / v.memTotalMb) * 100)
-      : 0;
+    v.memAvailMb != null && v.memTotalMb ? Math.round(((v.memTotalMb - v.memAvailMb) / v.memTotalMb) * 100) : 0;
   const memT = v.memAvailMb == null ? "muted" : v.memAvailMb < THRESHOLDS.memAvailWarnMb ? "warn" : "ok";
 
   const portsList = v.ports || [];
@@ -483,7 +520,8 @@ function renderVps(ov, hist) {
 
   const containers = (v.containers || [])
     .map(
-      (c) => `<div class="row"><span class="k mono">${esc(c.name)}</span>${stateLabel(c.healthy ? "ok" : "fail", c.healthy ? "Healthy" : c.status)}</div>`,
+      (c) =>
+        `<div class="row"><span class="k mono">${esc(c.name)}</span>${stateLabel(c.healthy ? "ok" : "fail", c.healthy ? "Healthy" : c.status)}</div>`,
     )
     .join("");
   const auxBlock =
@@ -491,7 +529,9 @@ function renderVps(ov, hist) {
       ? `<div class="row"><span class="k mono">${esc(cfg.auxContainersLabel)}</span><span class="muted">${v.auxRunning ?? 0}/${v.auxTotal} running</span></div>`
       : "";
   const containerBlock =
-    containers || auxBlock ? `<div class="list-2">${containers}${auxBlock}</div>` : `<p class="muted">No container status reported.</p>`;
+    containers || auxBlock
+      ? `<div class="list-2">${containers}${auxBlock}</div>`
+      : `<p class="muted">No container status reported.</p>`;
 
   const portsBlock = portsList.length
     ? `<div class="row ports-row">
@@ -507,7 +547,9 @@ function renderVps(ov, hist) {
         ? `${v.memAvailMb.toLocaleString()} MiB free`
         : "—";
 
-  const memRangeLabel = mem.length ? `${Math.min(...mem).toLocaleString()}–${Math.max(...mem).toLocaleString()} MiB` : "—";
+  const memRangeLabel = mem.length
+    ? `${Math.min(...mem).toLocaleString()}–${Math.max(...mem).toLocaleString()} MiB`
+    : "—";
   const memTotalHint = v.memTotalMb ? ` (of ${v.memTotalMb.toLocaleString()} MiB)` : "";
 
   el.innerHTML = `
@@ -698,10 +740,12 @@ function renderAll() {
 
   if (state.route === "/infra") {
     if (ov) renderInfraPage(ov, pageEl);
-    else pageEl.innerHTML = `<section class="panel"><div class="panel-head"><h2>Infrastructure</h2></div><p class="muted">Loading nodes…</p></section>`;
+    else
+      pageEl.innerHTML = `<section class="panel"><div class="panel-head"><h2>Infrastructure</h2></div><p class="muted">Loading nodes…</p></section>`;
   } else if (state.route === "/backups") {
     if (ov) renderBackupsPage(ov, pageEl);
-    else pageEl.innerHTML = `<section class="panel"><div class="panel-head"><h2>Backups</h2></div><p class="muted">Loading backups…</p></section>`;
+    else
+      pageEl.innerHTML = `<section class="panel"><div class="panel-head"><h2>Backups</h2></div><p class="muted">Loading backups…</p></section>`;
   } else if (state.route === "/db") {
     renderDbPage(pageEl);
   } else if (state.route === "/incidents") {
@@ -724,10 +768,11 @@ function renderInfraPage(ov, container) {
     container.innerHTML = `<section class="panel"><div class="panel-head"><h2>Infrastructure</h2></div><p class="muted">No node snapshots recorded yet.</p></section>`;
     return;
   }
-  container.innerHTML = nodes.map((node) => {
-    const isExternalProbe = node.diskPct == null && node.memTotalMb == null;
-    if (isExternalProbe) {
-      return `
+  container.innerHTML = nodes
+    .map((node) => {
+      const isExternalProbe = node.diskPct == null && node.memTotalMb == null;
+      if (isExternalProbe) {
+        return `
         <section class="panel">
           <div class="panel-head">
             <h2>Probe node: ${esc(node.nodeId)}</h2>
@@ -735,34 +780,43 @@ function renderInfraPage(ov, container) {
           </div>
           ${node.summary ? `<p class="muted">${esc(node.summary)}</p>` : `<p class="muted">External heartbeat probe.</p>`}
         </section>`;
-    }
+      }
 
-    const containers = node.containers ?? [];
-    const ports = node.ports ?? [];
-    const memUsed = node.memTotalMb != null && node.memAvailMb != null ? Math.max(0, node.memTotalMb - node.memAvailMb) : null;
-    const memPct = node.memTotalMb && memUsed != null ? Math.round((memUsed / node.memTotalMb) * 100) : 0;
-    const diskPct = Math.round(node.diskPct ?? 0);
-    const swapPct = Math.round(node.swapUsedPct ?? 0);
+      const containers = node.containers ?? [];
+      const ports = node.ports ?? [];
+      const memUsed =
+        node.memTotalMb != null && node.memAvailMb != null ? Math.max(0, node.memTotalMb - node.memAvailMb) : null;
+      const memPct = node.memTotalMb && memUsed != null ? Math.round((memUsed / node.memTotalMb) * 100) : 0;
+      const diskPct = Math.round(node.diskPct ?? 0);
+      const swapPct = Math.round(node.swapUsedPct ?? 0);
 
-    const contRows = containers.length
-      ? containers.map((c) => `
+      const contRows = containers.length
+        ? containers
+            .map(
+              (c) => `
           <tr>
             <td class="mono">${esc(c.name)}</td>
             <td>${stateLabel(c.healthy ? "ok" : "fail", c.healthy ? "healthy" : "unhealthy")}</td>
             <td class="muted">${esc(c.status)}</td>
-          </tr>`).join("")
-      : `<tr><td colspan="3" class="muted">No container data reported.</td></tr>`;
+          </tr>`,
+            )
+            .join("")
+        : `<tr><td colspan="3" class="muted">No container data reported.</td></tr>`;
 
-    const portRows = ports.length
-      ? ports.map((p) => `
+      const portRows = ports.length
+        ? ports
+            .map(
+              (p) => `
           <tr>
             <td class="mono">${esc(p.port)}</td>
             <td>${esc(p.label)}</td>
             <td>${stateLabel(p.open ? "ok" : "fail", p.open ? "open" : "closed")}</td>
-          </tr>`).join("")
-      : `<tr><td colspan="3" class="muted">No tunnel ports reported.</td></tr>`;
+          </tr>`,
+            )
+            .join("")
+        : `<tr><td colspan="3" class="muted">No tunnel ports reported.</td></tr>`;
 
-    return `
+      return `
       <section class="panel">
         <div class="panel-head">
           <h2>Node: ${esc(node.nodeId)}</h2>
@@ -790,7 +844,8 @@ function renderInfraPage(ov, container) {
         </div>
         ${node.summary ? `<details><summary>Watchdog summary</summary><pre>${esc(node.summary)}</pre></details>` : ""}
       </section>`;
-  }).join("");
+    })
+    .join("");
 }
 
 function renderBackupsPage(ov, container) {
@@ -804,14 +859,18 @@ function renderBackupsPage(ov, container) {
   };
 
   const hcRows = checks.length
-    ? checks.map((c) => `
+    ? checks
+        .map(
+          (c) => `
         <tr>
           <td class="ep-name">${esc(c.name)}</td>
           <td>${stateLabel(tone(c.status), c.status)}</td>
           <td class="mono">${esc(fmtRelIso(c.lastPing))}</td>
           <td class="mono">${esc(fmtFutureIso(c.nextPing))}</td>
           <td class="num mono">${esc(c.nPings ?? 0)}</td>
-        </tr>`).join("")
+        </tr>`,
+        )
+        .join("")
     : `<tr><td colspan="5" class="muted">No Healthchecks.io monitors configured.</td></tr>`;
 
   container.innerHTML = `
@@ -853,7 +912,9 @@ async function loadDbPage(tableName) {
   state.dbLoading = true;
   state.dbError = null;
   try {
-    const res = await fetch(`/api/db/tables?table=${encodeURIComponent(tableName)}&limit=40`, { signal: controller.signal });
+    const res = await fetch(`/api/db/tables?table=${encodeURIComponent(tableName)}&limit=40`, {
+      signal: controller.signal,
+    });
     if (!res.ok) throw new Error(await readErrorMessage(res, "DB"));
     state.dbInfo = await res.json();
     state.dbLoading = false;
@@ -889,10 +950,12 @@ function renderDbPage(container) {
   const rows = state.dbInfo.rows ?? [];
   const cols = rows.length ? Object.keys(rows[0]) : [];
 
-  const buttons = tables.map((t) => {
-    const active = t.name === state.dbTable;
-    return `<button type="button" class="seg-btn${active ? " active" : ""}" data-db-table="${esc(t.name)}" aria-pressed="${active}">${esc(t.name)} (${t.count})</button>`;
-  }).join("");
+  const buttons = tables
+    .map((t) => {
+      const active = t.name === state.dbTable;
+      return `<button type="button" class="seg-btn${active ? " active" : ""}" data-db-table="${esc(t.name)}" aria-pressed="${active}">${esc(t.name)} (${t.count})</button>`;
+    })
+    .join("");
 
   const headHtml = cols.map((c) => `<th>${esc(c)}</th>`).join("");
   const bodyHtml = rows.length
@@ -932,7 +995,9 @@ async function loadIncidentsPage(filter) {
   state.incidentsLoading = true;
   state.incidentsError = null;
   try {
-    const res = await fetch(`/api/incidents?status=${encodeURIComponent(filter)}&limit=100`, { signal: controller.signal });
+    const res = await fetch(`/api/incidents?status=${encodeURIComponent(filter)}&limit=100`, {
+      signal: controller.signal,
+    });
     if (!res.ok) throw new Error(await readErrorMessage(res, "Incidents"));
     state.incidentsList = await res.json();
     state.incidentsLoading = false;
@@ -951,10 +1016,12 @@ async function loadIncidentsPage(filter) {
 }
 
 function renderIncidentsPage(container) {
-  const filters = ["all", "open", "resolved"].map((f) => {
-    const active = state.incidentsFilter === f;
-    return `<button type="button" class="seg-btn${active ? " active" : ""}" data-inc-filter="${f}" aria-pressed="${active}">${f}</button>`;
-  }).join("");
+  const filters = ["all", "open", "resolved"]
+    .map((f) => {
+      const active = state.incidentsFilter === f;
+      return `<button type="button" class="seg-btn${active ? " active" : ""}" data-inc-filter="${f}" aria-pressed="${active}">${f}</button>`;
+    })
+    .join("");
 
   if (!state.incidentsList) {
     if (state.incidentsError) {
@@ -972,9 +1039,10 @@ function renderIncidentsPage(container) {
 
   const list = state.incidentsList.incidents ?? [];
   const rowsHtml = list.length
-    ? list.map((inc) => {
-        const dur = inc.resolved_at ? fmtDuration(inc.resolved_at - inc.opened_at) : "ongoing";
-        return `
+    ? list
+        .map((inc) => {
+          const dur = inc.resolved_at ? fmtDuration(inc.resolved_at - inc.opened_at) : "ongoing";
+          return `
           <tr>
             <td>${stateLabel(inc.status === "open" ? tone(inc.severity) : "ok", inc.status)}</td>
             <td class="ep-name">${esc(inc.title)}<span class="ep-sub">${esc(inc.source)}${inc.detail ? ` · ${esc(inc.detail)}` : ""}</span></td>
@@ -982,7 +1050,8 @@ function renderIncidentsPage(container) {
             <td class="mono">${esc(inc.resolved_at ? fmtTime(inc.resolved_at) : "—")}</td>
             <td class="num mono">${esc(dur)}</td>
           </tr>`;
-      }).join("")
+        })
+        .join("")
     : `<tr><td colspan="5" class="muted">No incidents matching filter.</td></tr>`;
 
   container.innerHTML = `
@@ -1180,7 +1249,9 @@ for (const btn of rangeButtons()) {
     const controller = new AbortController();
     historyController = controller;
     try {
-      const histRes = await fetch(`/api/history?range=${encodeURIComponent(nextRange)}&includeProbes=0`, { signal: controller.signal });
+      const histRes = await fetch(`/api/history?range=${encodeURIComponent(nextRange)}&includeProbes=0`, {
+        signal: controller.signal,
+      });
       if (controller.signal.aborted || state.range !== nextRange) return;
       if (!histRes.ok) throw new Error(await readErrorMessage(histRes, "History"));
       const historyData = await histRes.json();
@@ -1206,7 +1277,9 @@ document.getElementById("theme-btn").addEventListener("click", () => {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
   document.documentElement.classList.toggle("dark", next === "dark");
-  try { localStorage.setItem("theme", next); } catch {}
+  try {
+    localStorage.setItem("theme", next);
+  } catch {}
 });
 
 let lastDashboardLoadAt = 0;

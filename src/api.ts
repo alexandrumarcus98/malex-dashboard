@@ -1,13 +1,13 @@
 import { invalidateCaches, readCache, writeCache } from "./external";
 import { getProbeTargets } from "./probes";
 import {
-  NODE_STALE_SEC,
   type BackupLabels,
   type CfDayPoint,
   type DashboardLink,
   type Env,
   type HealthcheckItem,
   type IncidentRow,
+  NODE_STALE_SEC,
 } from "./types";
 
 const PROBE_STATS_CACHE_KEY = "probe_stats_7d";
@@ -66,7 +66,7 @@ function parseDashboardLinks(rawJson?: string): DashboardLink[] {
     return cachedLinks.value;
   }
   const compute = (): DashboardLink[] => {
-    if (!rawJson || !rawJson.trim()) {
+    if (!rawJson?.trim()) {
       return DEFAULT_LINKS;
     }
     try {
@@ -83,9 +83,7 @@ function parseDashboardLinks(rawJson?: string): DashboardLink[] {
           const parsedUrl = new URL(url);
           if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") continue;
           links.push({ label, url: parsedUrl.toString() });
-        } catch {
-          continue;
-        }
+        } catch {}
       }
       return parsed.length === 0 ? [] : links.length > 0 ? links : DEFAULT_LINKS;
     } catch {
@@ -104,7 +102,7 @@ function parseBackupLabels(rawJson?: string): BackupLabels {
     return cachedBackupLabels.value;
   }
   const compute = (): BackupLabels => {
-    if (!rawJson || !rawJson.trim()) {
+    if (!rawJson?.trim()) {
       return DEFAULT_BACKUP_LABELS;
     }
     try {
@@ -114,9 +112,13 @@ function parseBackupLabels(rawJson?: string): BackupLabels {
       }
       const rec = parsed as Record<string, unknown>;
       return {
-        primary: typeof rec.primary === "string" && rec.primary.trim() ? rec.primary.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.primary,
+        primary:
+          typeof rec.primary === "string" && rec.primary.trim()
+            ? rec.primary.trim().slice(0, 48)
+            : DEFAULT_BACKUP_LABELS.primary,
         app: typeof rec.app === "string" && rec.app.trim() ? rec.app.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.app,
-        sync: typeof rec.sync === "string" && rec.sync.trim() ? rec.sync.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.sync,
+        sync:
+          typeof rec.sync === "string" && rec.sync.trim() ? rec.sync.trim().slice(0, 48) : DEFAULT_BACKUP_LABELS.sync,
       };
     } catch {
       return DEFAULT_BACKUP_LABELS;
@@ -202,7 +204,11 @@ export async function getOverview(
   }
   const readDb = readFromPrimary ? env.DB : getReadDb(env.DB);
   const cachedOverview = await readCache<Record<string, unknown>>(readDb, OVERVIEW_CACHE_KEY);
-  if (cachedOverview && nowSec >= cachedOverview.updatedAt && nowSec - cachedOverview.updatedAt < OVERVIEW_CACHE_TTL_SEC) {
+  if (
+    cachedOverview &&
+    nowSec >= cachedOverview.updatedAt &&
+    nowSec - cachedOverview.updatedAt < OVERVIEW_CACHE_TTL_SEC
+  ) {
     writeIsolateCache(OVERVIEW_CACHE_KEY, cachedOverview.value, cachedOverview.updatedAt, cacheGen);
     return { ...cachedOverview.value, userEmail };
   }
@@ -215,8 +221,9 @@ export async function getOverview(
   const recentProbesLimit = Math.max(150, probeTargets.length * 40);
 
   const [vpsRowsRes, probeStatsCache, recentProbesRes, incidentsRes, hcCache, cfCache] = await Promise.all([
-    readDb.prepare(
-      `WITH RECURSIVE nodes(node_id) AS (
+    readDb
+      .prepare(
+        `WITH RECURSIVE nodes(node_id) AS (
          SELECT (SELECT node_id FROM vps_snapshots ORDER BY node_id ASC LIMIT 1)
          UNION ALL
          SELECT (SELECT node_id FROM vps_snapshots WHERE node_id > nodes.node_id ORDER BY node_id ASC LIMIT 1)
@@ -239,20 +246,23 @@ export async function getOverview(
        )
        WHERE n.node_id IS NOT NULL
        ORDER BY CASE WHEN v.node_id = ? THEN 0 ELSE 1 END, v.node_id ASC`,
-    )
+      )
       .bind(primaryNodeId)
       .all<VpsSnapshotRow>(),
     readCache<ProbeStatsRow[]>(readDb, PROBE_STATS_CACHE_KEY),
-    readDb.prepare(
-      `SELECT target, ok, status_code, latency_ms, detail_json, error, checked_at
+    readDb
+      .prepare(
+        `SELECT target, ok, status_code, latency_ms, detail_json, error, checked_at
        FROM probe_samples
        WHERE checked_at >= ?
        ORDER BY checked_at DESC, id DESC
        LIMIT ?`,
-    )
+      )
       .bind(since24h, recentProbesLimit)
       .all<ProbeRow>(),
-    readDb.prepare("SELECT * FROM incidents ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, opened_at DESC LIMIT 20").all<IncidentRow>(),
+    readDb
+      .prepare("SELECT * FROM incidents ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, opened_at DESC LIMIT 20")
+      .all<IncidentRow>(),
     readCache<HealthcheckItem[]>(readDb, "healthchecks"),
     readCache<CfDayPoint[]>(readDb, "cf_analytics"),
   ]);
@@ -265,8 +275,9 @@ export async function getOverview(
   ) {
     probeStatsRows = probeStatsCache.value;
   } else {
-    const probeStatsRes = await readDb.prepare(
-      `SELECT
+    const probeStatsRes = await readDb
+      .prepare(
+        `SELECT
         target,
         COUNT(*) AS total_7d,
         SUM(ok) AS ok_7d,
@@ -276,7 +287,7 @@ export async function getOverview(
        FROM probe_samples
        WHERE checked_at >= ?
        GROUP BY target`,
-    )
+      )
       .bind(since24h, since24h, since24h, since7d)
       .all<ProbeStatsRow>();
     probeStatsRows = probeStatsRes.results;
@@ -295,10 +306,8 @@ export async function getOverview(
     const samples = probesByTarget.get(target.id) ?? [];
     const latest = samples[0] ?? null;
     const stats = statsMap.get(target.id);
-    const uptime24h =
-      stats && stats.total_24h > 0 ? Number(((stats.ok_24h / stats.total_24h) * 100).toFixed(2)) : null;
-    const uptime7d =
-      stats && stats.total_7d > 0 ? Number(((stats.ok_7d / stats.total_7d) * 100).toFixed(2)) : null;
+    const uptime24h = stats && stats.total_24h > 0 ? Number(((stats.ok_24h / stats.total_24h) * 100).toFixed(2)) : null;
+    const uptime7d = stats && stats.total_7d > 0 ? Number(((stats.ok_7d / stats.total_7d) * 100).toFixed(2)) : null;
 
     return {
       id: target.id,
@@ -512,7 +521,11 @@ export async function getDbTables(
   db: D1Database,
   tableName: string | null,
   limit = 50,
-): Promise<{ tables: Array<{ name: string; count: number }>; selectedTable: string | null; rows: Array<Record<string, unknown>> }> {
+): Promise<{
+  tables: Array<{ name: string; count: number }>;
+  selectedTable: string | null;
+  rows: Array<Record<string, unknown>>;
+}> {
   const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
   const selectedTable = tableName && ALLOWED_DB_TABLES.has(tableName) ? tableName : null;
   const readDb = getReadDb(db);
@@ -567,4 +580,3 @@ export async function getIncidentsList(
   const res = await readDb.prepare(sql).bind(safeLimit).all<IncidentRow>();
   return { incidents: res.results ?? [] };
 }
-

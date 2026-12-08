@@ -1,6 +1,13 @@
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearIsolateCaches, getDbTables, getHistory, getIncidentsList, getOverview, invalidateDashboardCaches } from "../src/api";
+import {
+  clearIsolateCaches,
+  getDbTables,
+  getHistory,
+  getIncidentsList,
+  getOverview,
+  invalidateDashboardCaches,
+} from "../src/api";
 import { jsonResponse, timingSafeSecretEqual, verifyIngestAuth, verifyUserAccess } from "../src/auth";
 import { runScheduledTasks, tryAcquireManualCronCooldown } from "../src/cron";
 import { readCache, syncCfAnalytics, writeCache } from "../src/external";
@@ -8,7 +15,7 @@ import { getIncidentDebouncePolicy, syncIncidentState, syncIncidentStates } from
 import worker from "../src/index";
 import { handleIngest } from "../src/ingest";
 import { runEdgeProbes } from "../src/probes";
-import { NODE_STALE_SEC, type Env } from "../src/types";
+import { type Env, NODE_STALE_SEC } from "../src/types";
 
 interface SnapshotRow {
   id: number;
@@ -111,7 +118,7 @@ function createMockDb() {
           const matches = rows.vps_snapshots
             .filter((r) => r.node_id === nodeId)
             .sort((a, b) => b.created_at - a.created_at || b.id - a.id);
-          return (matches[0] ? ({ created_at: matches[0].created_at } as T) : null);
+          return matches[0] ? ({ created_at: matches[0].created_at } as T) : null;
         }
         return null;
       },
@@ -202,7 +209,10 @@ function createMockDb() {
         }
         if (sql.includes("FROM probe_samples") && sql.includes("GROUP BY bucket_t, target")) {
           const since = bound[0] as number;
-          const buckets = new Map<string, { bucket_t: number; target: string; total: number; okSum: number; msSum: number }>();
+          const buckets = new Map<
+            string,
+            { bucket_t: number; target: string; total: number; okSum: number; msSum: number }
+          >();
           for (const r of rows.probe_samples) {
             if (r.checked_at < since) continue;
             const bucketT = Math.floor(r.checked_at / 3600) * 3600;
@@ -719,7 +729,12 @@ describe("getOverview & getHistory", () => {
     const { db } = createMockDb();
     await handleIngest(db, { node_id: "vps", hostname: "host-a", status: "OK", disk_pct: 40 }, "vps", 5000);
     await handleIngest(db, { node_id: "vps", hostname: "host-a", status: "OK", disk_pct: 45 }, "vps", 5000);
-    await handleIngest(db, { node_id: "remote-probe", status: "OK", summary: "ok" }, "node", 5000 - NODE_STALE_SEC - 10);
+    await handleIngest(
+      db,
+      { node_id: "remote-probe", status: "OK", summary: "ok" },
+      "node",
+      5000 - NODE_STALE_SEC - 10,
+    );
 
     const env = makeEnv(db, {
       DASHBOARD_NAME: "Fleet Ops",
@@ -730,7 +745,12 @@ describe("getOverview & getHistory", () => {
       ]),
     });
     const overview = await getOverview(env, "ops@example.com", 5000);
-    const nodes = overview.nodes as Array<{ nodeId: string; hostname: string | null; diskPct: number | null; stale: boolean }>;
+    const nodes = overview.nodes as Array<{
+      nodeId: string;
+      hostname: string | null;
+      diskPct: number | null;
+      stale: boolean;
+    }>;
     const cfg = overview.config as {
       dashboardName: string;
       auxContainersLabel: string;
@@ -933,14 +953,17 @@ describe("getOverview & getHistory", () => {
 describe("syncCfAnalytics", () => {
   it("preserves existing cache when GraphQL returns HTTP 200 with errors or missing data", async () => {
     const { db } = createMockDb();
-    const cachedPoints = [{ date: "2026-11-10", requests: 1200, cachedRequests: 900, bytes: 50000, threats: 1, pageViews: 300 }];
+    const cachedPoints = [
+      { date: "2026-11-10", requests: 1200, cachedRequests: 900, bytes: 50000, threats: 1, pageViews: 300 },
+    ];
     await writeCache(db, "cf_analytics", cachedPoints, 1000);
 
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(JSON.stringify({ data: null, errors: [{ message: "quota exceeded" }] }), { status: 200 }),
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ data: null, errors: [{ message: "quota exceeded" }] }), { status: 200 }),
       ),
     );
 
@@ -979,7 +1002,12 @@ describe("probes.ts", () => {
 
     const targets = [
       { id: "site-apex", label: "example.com", url: "https://example.com/" },
-      { id: "api-health", label: "api.example.com/api/health", url: "https://api.example.com/api/health", parseJson: true },
+      {
+        id: "api-health",
+        label: "api.example.com/api/health",
+        url: "https://api.example.com/api/health",
+        parseJson: true,
+      },
     ];
     const results = await runEdgeProbes(db, 1000, targets);
     const api = results.find((r) => r.target === "api-health");
@@ -996,7 +1024,9 @@ describe("probes.ts", () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes("/api/health")) {
-          return new Response(JSON.stringify({ status: "healthy", db_ok: false, service: "media-api" }), { status: 200 });
+          return new Response(JSON.stringify({ status: "healthy", db_ok: false, service: "media-api" }), {
+            status: 200,
+          });
         }
         return new Response("ok", { status: 200 });
       }),
@@ -1016,7 +1046,10 @@ describe("probes.ts", () => {
 describe("cron.ts dynamic node heartbeat monitoring", () => {
   it("opens heartbeat incident for any discovered node after 35m and resolves immediately on ingest", async () => {
     const { db, rows } = createMockDb();
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("ok", { status: 200 })));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("ok", { status: 200 })),
+    );
 
     await handleIngest(db, { node_id: "eu-probe", status: "OK", summary: "ok" }, "node", 1000);
     const env = makeEnv(db, {
@@ -1079,7 +1112,9 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         if (String(input).includes("/api/health")) {
-          return new Response(JSON.stringify({ status: "healthy", db_ok: true, service: "media-api" }), { status: 200 });
+          return new Response(JSON.stringify({ status: "healthy", db_ok: true, service: "media-api" }), {
+            status: 200,
+          });
         }
         return new Response("ok", { status: 200 });
       }),
@@ -1103,10 +1138,7 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
     );
     expect(crossFetchSite.status).toBe(403);
 
-    const missingHeaders = await worker.fetch(
-      new Request("http://localhost/api/cron/run", { method: "POST" }),
-      env,
-    );
+    const missingHeaders = await worker.fetch(new Request("http://localhost/api/cron/run", { method: "POST" }), env);
     expect(missingHeaders.status).toBe(403);
 
     const first = await worker.fetch(
@@ -1409,7 +1441,9 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
     });
 
     await runScheduledTasks(envWithExpiring, nowSec);
-    const openTokenIncidents = rows.incidents.filter((i) => i.source.startsWith("token-expiry:") && i.status === "open");
+    const openTokenIncidents = rows.incidents.filter(
+      (i) => i.source.startsWith("token-expiry:") && i.status === "open",
+    );
     expect(openTokenIncidents).toHaveLength(1);
     expect(openTokenIncidents[0].source).toBe("token-expiry:azure-fr");
     expect(openTokenIncidents[0].severity).toBe("warn");
@@ -1484,8 +1518,18 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
       .map((c) => String(c[0]))
       .filter((s) => s.startsWith("{"))
       .map((s) => JSON.parse(s) as { event: string; source: string; status: number; ms: number });
-    expect(structuredLogs).toContainEqual({ event: "config_invalid", source: "SERVICE_TOKEN_EXPIRIES_JSON", status: 0, ms: 0 });
-    expect(structuredLogs).toContainEqual({ event: "config_invalid", source: "token-expiry:azure-fr", status: 0, ms: 0 });
+    expect(structuredLogs).toContainEqual({
+      event: "config_invalid",
+      source: "SERVICE_TOKEN_EXPIRIES_JSON",
+      status: 0,
+      ms: 0,
+    });
+    expect(structuredLogs).toContainEqual({
+      event: "config_invalid",
+      source: "token-expiry:azure-fr",
+      status: 0,
+      ms: 0,
+    });
     warnSpy.mockRestore();
   });
 
@@ -1508,9 +1552,9 @@ describe("Worker HTTP security headers, CSRF, cooldown & error handler", () => {
       .filter((s) => s.startsWith("{"))
       .map((s) => JSON.parse(s) as { event: string; source: string; status: number; ms: number });
 
-    expect(structuredLogs.some((l) => l.event === "sync_failed" && l.source === "healthchecks" && l.status === 502)).toBe(
-      true,
-    );
+    expect(
+      structuredLogs.some((l) => l.event === "sync_failed" && l.source === "healthchecks" && l.status === 502),
+    ).toBe(true);
     expect(structuredLogs.some((l) => l.event === "probe_failed" && l.source === "probe:api" && l.status === 502)).toBe(
       true,
     );
@@ -1591,9 +1635,30 @@ describe("Incident debounce, batching & migration", () => {
     await syncIncidentStates(
       db,
       [
-        { source: "probe:site-apex", kind: "probe", isHealthy: false, severity: "critical", title: "apex down", detail: "502" },
-        { source: "probe:api-health", kind: "probe", isHealthy: false, severity: "critical", title: "api down", detail: "503" },
-        { source: "vps:heartbeat", kind: "heartbeat", isHealthy: false, severity: "warn", title: "vps stale", detail: "Last ingest at 2026-01-01T00:00:00.000Z" },
+        {
+          source: "probe:site-apex",
+          kind: "probe",
+          isHealthy: false,
+          severity: "critical",
+          title: "apex down",
+          detail: "502",
+        },
+        {
+          source: "probe:api-health",
+          kind: "probe",
+          isHealthy: false,
+          severity: "critical",
+          title: "api down",
+          detail: "503",
+        },
+        {
+          source: "vps:heartbeat",
+          kind: "heartbeat",
+          isHealthy: false,
+          severity: "warn",
+          title: "vps stale",
+          detail: "Last ingest at 2026-01-01T00:00:00.000Z",
+        },
       ],
       5000,
     );
@@ -1616,7 +1681,14 @@ describe("Incident debounce, batching & migration", () => {
       db,
       [
         { source: "probe:dup", kind: "probe", isHealthy: false, severity: "warn", title: "dup warn", detail: "502" },
-        { source: "probe:dup", kind: "probe", isHealthy: false, severity: "critical", title: "dup down", detail: "503" },
+        {
+          source: "probe:dup",
+          kind: "probe",
+          isHealthy: false,
+          severity: "critical",
+          title: "dup down",
+          detail: "503",
+        },
       ],
       6000,
     );
@@ -1628,7 +1700,14 @@ describe("Incident debounce, batching & migration", () => {
       db,
       [
         { source: "probe:dup", kind: "probe", isHealthy: true, severity: "critical", title: "dup ok", detail: null },
-        { source: "probe:dup", kind: "probe", isHealthy: false, severity: "critical", title: "dup down", detail: "503" },
+        {
+          source: "probe:dup",
+          kind: "probe",
+          isHealthy: false,
+          severity: "critical",
+          title: "dup down",
+          detail: "503",
+        },
       ],
       6300,
     );
@@ -1660,7 +1739,10 @@ describe("Incident debounce, batching & migration", () => {
     });
 
     const { db, rows } = createMockDb();
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("ok", { status: 200 })));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("ok", { status: 200 })),
+    );
 
     await handleIngest(db, { node_id: "probe", status: "OK", summary: "ok" }, "vps", 1000);
     await handleIngest(db, { node_id: "watchdog", status: "OK", summary: "ok" }, "vps", 1000);
@@ -1688,7 +1770,10 @@ describe("Incident debounce, batching & migration", () => {
 
   it("keeps stale heartbeat detail stable across cron runs without rewriting unchanged open incidents", async () => {
     const { db, rows } = createMockDb();
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("ok", { status: 200 })));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("ok", { status: 200 })),
+    );
 
     await handleIngest(db, { node_id: "vps", status: "OK", summary: "ok" }, "vps", 1000);
     const env = makeEnv(db, {
@@ -1710,7 +1795,9 @@ describe("Incident debounce, batching & migration", () => {
   it("applies 0004_incident_state.sql cleanly on top of existing migrations 0001-0003", async () => {
     const fs = (await import("node:fs" as string)) as { readFileSync: (path: URL, enc: string) => string };
     const { DatabaseSync } = (await import("node:sqlite" as string)) as {
-      DatabaseSync: new (path: string) => {
+      DatabaseSync: new (
+        path: string,
+      ) => {
         exec: (sql: string) => void;
         prepare: (sql: string) => { get: (...args: unknown[]) => unknown };
         close: () => void;
@@ -1719,11 +1806,7 @@ describe("Incident debounce, batching & migration", () => {
 
     const sqlite = new DatabaseSync(":memory:");
     try {
-      const migrationFiles = [
-        "0001_init.sql",
-        "0002_indexes.sql",
-        "0003_incident_unique_and_cleanup.sql",
-      ];
+      const migrationFiles = ["0001_init.sql", "0002_indexes.sql", "0003_incident_unique_and_cleanup.sql"];
       const baseUrl = (import.meta as unknown as { url: string }).url;
       for (const file of migrationFiles) {
         const sql = fs.readFileSync(new URL(`../migrations/${file}`, baseUrl), "utf8");
@@ -1743,7 +1826,12 @@ describe("Incident debounce, batching & migration", () => {
       );
       const row = sqlite
         .prepare("SELECT source, consecutive_bad, consecutive_good, updated_at FROM incident_state WHERE source = ?")
-        .get("probe:site-apex") as { source: string; consecutive_bad: number; consecutive_good: number; updated_at: number };
+        .get("probe:site-apex") as {
+        source: string;
+        consecutive_bad: number;
+        consecutive_good: number;
+        updated_at: number;
+      };
       expect(row).toEqual({
         source: "probe:site-apex",
         consecutive_bad: 1,

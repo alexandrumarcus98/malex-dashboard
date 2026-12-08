@@ -62,7 +62,9 @@ describe("azure-probe probeLogic", () => {
           throw new Error("connect ETIMEDOUT");
         }
         if (url.includes("/api/health")) {
-          return new Response(JSON.stringify({ status: "healthy", db_ok: true, service: "media-api" }), { status: 200 });
+          return new Response(JSON.stringify({ status: "healthy", db_ok: true, service: "media-api" }), {
+            status: 200,
+          });
         }
         return {
           status: 200,
@@ -111,7 +113,9 @@ describe("azure-probe probeLogic", () => {
           } as unknown as Response;
         }
         if (url.includes("/api/health")) {
-          return new Response(JSON.stringify({ status: "healthy", db_ok: true, service: "media-api" }), { status: 200 });
+          return new Response(JSON.stringify({ status: "healthy", db_ok: true, service: "media-api" }), {
+            status: 200,
+          });
         }
         return { status: 200, ok: true, body: { cancel: cancelMock } } as unknown as Response;
       }),

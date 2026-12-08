@@ -113,4 +113,3 @@ export interface IncidentRow {
   opened_at: number;
   resolved_at: number | null;
 }
-

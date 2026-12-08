@@ -2,7 +2,7 @@ import { invalidateDashboardCaches } from "./api";
 import { readCache, syncCfAnalytics, syncHealthchecks } from "./external";
 import { syncIncidentStates } from "./incidents";
 import { getProbeTargets, runEdgeProbes } from "./probes";
-import { MANUAL_CRON_COOLDOWN_SEC, NODE_STALE_SEC, type Env } from "./types";
+import { type Env, MANUAL_CRON_COOLDOWN_SEC, NODE_STALE_SEC } from "./types";
 
 const STALE_MINUTES = Math.round(NODE_STALE_SEC / 60);
 const TOKEN_EXPIRY_WARN_SEC = 14 * 86400;
@@ -22,7 +22,9 @@ function parseTokenExpiries(rawJson?: string): ParsedTokenExpiries {
   try {
     const parsed = JSON.parse(trimmed) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      console.warn(JSON.stringify({ event: "config_invalid", source: "SERVICE_TOKEN_EXPIRIES_JSON", status: 0, ms: 0 }));
+      console.warn(
+        JSON.stringify({ event: "config_invalid", source: "SERVICE_TOKEN_EXPIRIES_JSON", status: 0, ms: 0 }),
+      );
       return { ok: false, entries: [], invalidNames: new Set() };
     }
     const entries: Array<{ name: string; dateStr: string; expiresAtSec: number }> = [];
@@ -34,7 +36,9 @@ function parseTokenExpiries(rawJson?: string): ParsedTokenExpiries {
       const ms = dateStr ? Date.parse(dateStr) : Number.NaN;
       if (!dateStr || Number.isNaN(ms)) {
         invalidNames.add(name);
-        console.warn(JSON.stringify({ event: "config_invalid", source: `${TOKEN_EXPIRY_SOURCE_PREFIX}${name}`, status: 0, ms: 0 }));
+        console.warn(
+          JSON.stringify({ event: "config_invalid", source: `${TOKEN_EXPIRY_SOURCE_PREFIX}${name}`, status: 0, ms: 0 }),
+        );
         continue;
       }
       entries.push({ name, dateStr, expiresAtSec: Math.floor(ms / 1000) });
@@ -102,7 +106,7 @@ function parseHeartbeatLabels(rawJson?: string): Map<string, string> {
     return cachedHeartbeatLabels.value;
   }
   const labels = new Map<string, string>();
-  if (!rawJson || !rawJson.trim()) {
+  if (!rawJson?.trim()) {
     cachedHeartbeatLabels = { raw: rawJson, value: labels };
     return labels;
   }
@@ -172,9 +176,9 @@ export async function runScheduledTasks(env: Env, nowSec: number, forceAnalytics
     ]);
 
     const labelMap = parseHeartbeatLabels(env.HEARTBEAT_NODES_JSON);
-    const latestNodes = await env.DB
-      .prepare("SELECT node_id, MAX(created_at) AS created_at FROM vps_snapshots GROUP BY node_id")
-      .all<{ node_id: string; created_at: number }>();
+    const latestNodes = await env.DB.prepare(
+      "SELECT node_id, MAX(created_at) AS created_at FROM vps_snapshots GROUP BY node_id",
+    ).all<{ node_id: string; created_at: number }>();
 
     await syncIncidentStates(
       env.DB,
@@ -216,4 +220,3 @@ export async function runScheduledTasks(env: Env, nowSec: number, forceAnalytics
     throw err;
   }
 }
-

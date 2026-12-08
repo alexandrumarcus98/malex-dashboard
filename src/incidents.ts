@@ -46,10 +46,7 @@ const SOURCE_DEBOUNCE_RULES: Array<{
 ];
 
 /** Return the debounce thresholds for a given incident source and optional explicit kind. */
-export function getIncidentDebouncePolicy(
-  source: string,
-  kind?: IncidentSourceKind,
-): IncidentDebouncePolicy {
+export function getIncidentDebouncePolicy(source: string, kind?: IncidentSourceKind): IncidentDebouncePolicy {
   if (kind !== undefined) {
     return POLICY_BY_KIND[kind];
   }
@@ -66,11 +63,7 @@ export function getIncidentDebouncePolicy(
  * Executes all incident_state upserts and guarded incident writes in a single
  * atomic db.batch(...) call with no prior snapshot reads.
  */
-export async function syncIncidentStates(
-  db: D1Database,
-  items: IncidentSyncItem[],
-  nowSec: number,
-): Promise<void> {
+export async function syncIncidentStates(db: D1Database, items: IncidentSyncItem[], nowSec: number): Promise<void> {
   if (items.length === 0) {
     return;
   }
@@ -115,7 +108,10 @@ export async function syncIncidentStates(
   const deduped = new Map<string, IncidentSyncItem>();
   for (const item of items) {
     const prev = deduped.get(item.source);
-    if (!prev || (!item.isHealthy && (prev.isHealthy || (item.severity === "critical" && prev.severity !== "critical")))) {
+    if (
+      !prev ||
+      (!item.isHealthy && (prev.isHealthy || (item.severity === "critical" && prev.severity !== "critical")))
+    ) {
       deduped.set(item.source, item);
     }
   }
@@ -132,15 +128,7 @@ export async function syncIncidentStates(
 
       stmts.push(unhealthyUpsertStmt.bind(item.source, nowSec));
       stmts.push(
-        updateOpenStmt.bind(
-          item.severity,
-          item.title,
-          nextDetail,
-          item.source,
-          item.severity,
-          item.title,
-          nextDetail,
-        ),
+        updateOpenStmt.bind(item.severity, item.title, nextDetail, item.source, item.severity, item.title, nextDetail),
       );
       stmts.push(
         insertOpenStmt.bind(
@@ -164,10 +152,7 @@ export async function syncIncidentStates(
  * Synchronize open/resolved incident state for a single named source.
  * Thin wrapper over syncIncidentStates for single-item callers.
  */
-export async function syncIncidentState(
-  db: D1Database,
-  params: IncidentSyncItem & { nowSec: number },
-): Promise<void> {
+export async function syncIncidentState(db: D1Database, params: IncidentSyncItem & { nowSec: number }): Promise<void> {
   await syncIncidentStates(
     db,
     [

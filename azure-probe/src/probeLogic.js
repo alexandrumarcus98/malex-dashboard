@@ -158,7 +158,9 @@ async function runProbeAndPush(env, logger, options = {}) {
     }
     await sleep(retryDelays[attempt]);
   }
-  return lastStatus !== undefined ? { summary, allOk, pushed: false, status: lastStatus } : { summary, allOk, pushed: false };
+  return lastStatus !== undefined
+    ? { summary, allOk, pushed: false, status: lastStatus }
+    : { summary, allOk, pushed: false };
 }
 
 module.exports = {
@@ -167,4 +169,3 @@ module.exports = {
   checkTarget,
   runProbeAndPush,
 };
-
