@@ -1,6 +1,6 @@
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearIsolateCaches, getHistory, getOverview, invalidateDashboardCaches } from "../src/api";
+import { clearIsolateCaches, getDbTables, getHistory, getIncidentsList, getOverview, invalidateDashboardCaches } from "../src/api";
 import { jsonResponse, timingSafeSecretEqual, verifyIngestAuth, verifyUserAccess } from "../src/auth";
 import { runScheduledTasks, tryAcquireManualCronCooldown } from "../src/cron";
 import { readCache, syncCfAnalytics, writeCache } from "../src/external";
@@ -776,6 +776,24 @@ describe("getOverview & getHistory", () => {
     executedSql.length = 0;
     await getOverview(env, "alice@example.com", 10_030);
     expect(executedSql.length).toBeGreaterThan(0);
+  });
+
+  it("uses D1 withSession('first-unconstrained') for read-only queries and primary for post-cron reads", async () => {
+    const { db } = createMockDb();
+    const withSessionSpy = vi.fn(() => db as unknown as D1DatabaseSession);
+    (db as unknown as { withSession: typeof withSessionSpy }).withSession = withSessionSpy;
+    const env = makeEnv(db);
+
+    await getOverview(env, "alice@example.com", 20_000);
+    await getHistory(db, "24h", 20_000, false);
+    await getDbTables(db, null, 10);
+    await getIncidentsList(db, "all", 10);
+    expect(withSessionSpy).toHaveBeenCalledTimes(4);
+    expect(withSessionSpy).toHaveBeenCalledWith("first-unconstrained");
+
+    withSessionSpy.mockClear();
+    await getOverview(env, "alice@example.com", 20_001, true);
+    expect(withSessionSpy).not.toHaveBeenCalled();
   });
 });
 

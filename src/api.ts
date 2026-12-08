@@ -155,13 +155,23 @@ function safeJsonParse<T>(raw: string | null, fallback: T): T {
   }
 }
 
+export function getReadDb(db: D1Database): D1Database | D1DatabaseSession {
+  return typeof db.withSession === "function" ? db.withSession("first-unconstrained") : db;
+}
+
 /** Build the dashboard overview response used by the UI. */
-export async function getOverview(env: Env, userEmail: string, nowSec: number): Promise<Record<string, unknown>> {
-  const isolateHit = readIsolateCache(OVERVIEW_CACHE_KEY, nowSec, OVERVIEW_CACHE_TTL_SEC);
+export async function getOverview(
+  env: Env,
+  userEmail: string,
+  nowSec: number,
+  readFromPrimary = false,
+): Promise<Record<string, unknown>> {
+  const isolateHit = readFromPrimary ? null : readIsolateCache(OVERVIEW_CACHE_KEY, nowSec, OVERVIEW_CACHE_TTL_SEC);
   if (isolateHit) {
     return { ...isolateHit, userEmail };
   }
-  const cachedOverview = await readCache<Record<string, unknown>>(env.DB, OVERVIEW_CACHE_KEY);
+  const readDb = readFromPrimary ? env.DB : getReadDb(env.DB);
+  const cachedOverview = await readCache<Record<string, unknown>>(readDb, OVERVIEW_CACHE_KEY);
   if (cachedOverview && nowSec >= cachedOverview.updatedAt && nowSec - cachedOverview.updatedAt < OVERVIEW_CACHE_TTL_SEC) {
     isolateCache.set(OVERVIEW_CACHE_KEY, { value: cachedOverview.value, updatedAt: cachedOverview.updatedAt });
     return { ...cachedOverview.value, userEmail };
@@ -175,7 +185,7 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
   const recentProbesLimit = Math.max(150, probeTargets.length * 40);
 
   const [vpsRowsRes, probeStatsCache, recentProbesRes, incidentsRes, hcCache, cfCache] = await Promise.all([
-    env.DB.prepare(
+    readDb.prepare(
       `WITH RECURSIVE nodes(node_id) AS (
          SELECT (SELECT node_id FROM vps_snapshots ORDER BY node_id ASC LIMIT 1)
          UNION ALL
@@ -196,8 +206,8 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
     )
       .bind(primaryNodeId)
       .all<VpsSnapshotRow>(),
-    readCache<ProbeStatsRow[]>(env.DB, PROBE_STATS_CACHE_KEY),
-    env.DB.prepare(
+    readCache<ProbeStatsRow[]>(readDb, PROBE_STATS_CACHE_KEY),
+    readDb.prepare(
       `SELECT target, ok, status_code, latency_ms, detail_json, error, checked_at
        FROM probe_samples
        WHERE checked_at >= ?
@@ -206,9 +216,9 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
     )
       .bind(since24h, recentProbesLimit)
       .all<ProbeRow>(),
-    env.DB.prepare("SELECT * FROM incidents ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, opened_at DESC LIMIT 20").all<IncidentRow>(),
-    readCache<HealthcheckItem[]>(env.DB, "healthchecks"),
-    readCache<CfDayPoint[]>(env.DB, "cf_analytics"),
+    readDb.prepare("SELECT * FROM incidents ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, opened_at DESC LIMIT 20").all<IncidentRow>(),
+    readCache<HealthcheckItem[]>(readDb, "healthchecks"),
+    readCache<CfDayPoint[]>(readDb, "cf_analytics"),
   ]);
 
   let probeStatsRows: ProbeStatsRow[];
@@ -219,7 +229,7 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
   ) {
     probeStatsRows = probeStatsCache.value;
   } else {
-    const probeStatsRes = await env.DB.prepare(
+    const probeStatsRes = await readDb.prepare(
       `SELECT
         target,
         COUNT(*) AS total_7d,
@@ -348,7 +358,10 @@ export async function getHistory(
     if (isolateHit) {
       return isolateHit;
     }
-    const cachedHist = await readCache<Record<string, unknown>>(db, HISTORY_7D_CACHE_KEY);
+  }
+  const readDb = getReadDb(db);
+  if (range === "7d" && !includeProbes) {
+    const cachedHist = await readCache<Record<string, unknown>>(readDb, HISTORY_7D_CACHE_KEY);
     if (cachedHist && nowSec >= cachedHist.updatedAt && nowSec - cachedHist.updatedAt < HISTORY_7D_CACHE_TTL_SEC) {
       isolateCache.set(HISTORY_7D_CACHE_KEY, { value: cachedHist.value, updatedAt: cachedHist.updatedAt });
       return cachedHist.value;
@@ -358,7 +371,7 @@ export async function getHistory(
   const since = nowSec - windowSec;
   const probeLimit = range === "7d" ? 6500 : 1500;
 
-  const vpsQuery = db
+  const vpsQuery = readDb
     .prepare(
       `SELECT disk_pct, mem_avail_mb, mem_total_mb, swap_used_pct, created_at
        FROM vps_snapshots
@@ -376,7 +389,7 @@ export async function getHistory(
     }>();
 
   const probeQuery = includeProbes
-    ? db
+    ? readDb
         .prepare(
           `SELECT target, ok, latency_ms, checked_at
            FROM probe_samples
@@ -427,16 +440,17 @@ export async function getDbTables(
 ): Promise<{ tables: Array<{ name: string; count: number }>; selectedTable: string | null; rows: Array<Record<string, unknown>> }> {
   const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
   const selectedTable = tableName && ALLOWED_DB_TABLES.has(tableName) ? tableName : null;
+  const readDb = getReadDb(db);
 
   const countsPromise = Promise.all(
     [...ALLOWED_DB_TABLES].map(async (name) => {
-      const row = await db.prepare(`SELECT COUNT(*) AS cnt FROM ${name}`).first<{ cnt: number }>();
+      const row = await readDb.prepare(`SELECT COUNT(*) AS cnt FROM ${name}`).first<{ cnt: number }>();
       return { name, count: Number(row?.cnt ?? 0) };
     }),
   );
 
   const rowsPromise = selectedTable
-    ? db
+    ? readDb
         .prepare(
           `SELECT * FROM ${selectedTable} ORDER BY ${selectedTable === "cache_kv" ? "updated_at DESC" : "id DESC"} LIMIT ?`,
         )
@@ -468,13 +482,14 @@ export async function getIncidentsList(
   limit = 100,
 ): Promise<{ incidents: IncidentRow[] }> {
   const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+  const readDb = getReadDb(db);
   const sql =
     statusFilter === "open"
       ? "SELECT * FROM incidents WHERE status = 'open' ORDER BY opened_at DESC LIMIT ?"
       : statusFilter === "resolved"
         ? "SELECT * FROM incidents WHERE status = 'resolved' ORDER BY opened_at DESC LIMIT ?"
         : "SELECT * FROM incidents ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, opened_at DESC LIMIT ?";
-  const res = await db.prepare(sql).bind(safeLimit).all<IncidentRow>();
+  const res = await readDb.prepare(sql).bind(safeLimit).all<IncidentRow>();
   return { incidents: res.results ?? [] };
 }
 

@@ -146,7 +146,7 @@ export default {
             );
           }
           await runScheduledTasks(env, nowSec, true);
-          const overview = await getOverview(env, user.email, nowSec);
+          const overview = await getOverview(env, user.email, nowSec, true);
           return jsonResponse(overview);
         }
 
