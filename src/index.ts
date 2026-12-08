@@ -108,7 +108,7 @@ export default {
 
         if (url.pathname === "/api/history" && request.method === "GET") {
           const range = url.searchParams.get("range") === "7d" ? "7d" : "24h";
-          const includeProbes = url.searchParams.get("includeProbes") !== "0";
+          const includeProbes = url.searchParams.get("includeProbes") === "1";
           const primaryNodeId = (env.PRIMARY_NODE_ID || "vps").trim() || "vps";
           const history = await getHistory(env.DB, range, nowSec, includeProbes, primaryNodeId);
           return jsonResponse(history);

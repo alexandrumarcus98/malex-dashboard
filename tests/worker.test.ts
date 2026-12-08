@@ -183,9 +183,32 @@ function createMockDb() {
             .slice(0, 300);
           return { results: results as T[] };
         }
+        if (sql.includes("FROM probe_samples") && sql.includes("GROUP BY bucket_t, target")) {
+          const since = bound[0] as number;
+          const buckets = new Map<string, { bucket_t: number; target: string; total: number; okSum: number; msSum: number }>();
+          for (const r of rows.probe_samples) {
+            if (r.checked_at < since) continue;
+            const bucketT = Math.floor(r.checked_at / 3600) * 3600;
+            const key = `${bucketT}:${r.target}`;
+            const cur = buckets.get(key) ?? { bucket_t: bucketT, target: r.target, total: 0, okSum: 0, msSum: 0 };
+            cur.total += 1;
+            cur.okSum += r.ok;
+            cur.msSum += r.latency_ms;
+            buckets.set(key, cur);
+          }
+          const results = [...buckets.values()]
+            .sort((a, b) => a.bucket_t - b.bucket_t || a.target.localeCompare(b.target))
+            .map((b) => ({
+              bucket_t: b.bucket_t,
+              target: b.target,
+              avg_ms: Math.round(b.msSum / b.total),
+              ok_ratio: Number((b.okSum / b.total).toFixed(4)),
+            }));
+          return { results: results as T[] };
+        }
         if (sql.includes("FROM probe_samples") && sql.includes("ORDER BY checked_at DESC, id DESC")) {
           const since = bound[0] as number;
-          const limit = bound[1] as number;
+          const limit = (bound[1] as number | undefined) ?? 1500;
           const results = rows.probe_samples
             .filter((p) => p.checked_at >= since)
             .sort((a, b) => b.checked_at - a.checked_at || b.id - a.id)
@@ -734,12 +757,20 @@ describe("getOverview & getHistory", () => {
     }
 
     const full7d = await getHistory(db, "7d", nowSec, true);
-    const probeSeries = full7d.probeSeries as Array<{ t: number }>;
+    const probeSeries = full7d.probeSeries as Array<{ t: number; ok: boolean; okRatio?: number; ms: number }>;
     const vpsSeries = full7d.vpsSeries as Array<{ t: number; memAvailMb: number }>;
 
-    expect(probeSeries).toHaveLength(3000);
-    expect(probeSeries[0].t).toBe(since7d);
-    expect(probeSeries[probeSeries.length - 1].t).toBe(since7d + 2999 * 200);
+    // 3000 samples * 200s = 600,000s (~167 hourly buckets), downsampled in SQL instead of returning 3000 raw rows
+    expect(probeSeries.length).toBeLessThanOrEqual(168);
+    expect(probeSeries.length).toBeGreaterThan(150);
+    expect(probeSeries[0].t % 3600).toBe(0);
+    expect(probeSeries[0].okRatio).toBe(1);
+    expect(probeSeries[probeSeries.length - 1].t).toBeGreaterThanOrEqual(probeSeries[0].t);
+
+    // 24h range stays raw
+    const raw24h = await getHistory(db, "24h", nowSec, true);
+    const raw24hProbes = raw24h.probeSeries as Array<{ t: number }>;
+    expect(raw24hProbes.length).toBeGreaterThan(400);
 
     // vpsSeries capped at 720 newest points, ordered chronologically
     expect(vpsSeries).toHaveLength(720);
@@ -750,6 +781,12 @@ describe("getOverview & getHistory", () => {
     const noProbes = await getHistory(db, "7d", nowSec, false);
     expect(noProbes.probeSeries).toEqual([]);
     expect(executedSql.some((s) => s.includes("probe_samples"))).toBe(false);
+
+    // Default /api/history omits probes unless includeProbes=1
+    const env = makeEnv(db, { LOCAL_DEV_BYPASS: "true" });
+    const defaultHistRes = await worker.fetch(new Request("http://localhost/api/history?range=24h"), env);
+    const defaultHist = (await defaultHistRes.json()) as { probeSeries: unknown[] };
+    expect(defaultHist.probeSeries).toEqual([]);
   });
 
   it("serves warm overview and 7d history from in-isolate cache without D1 reads, merges userEmail per request, and clears on invalidation", async () => {

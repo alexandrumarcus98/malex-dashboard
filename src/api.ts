@@ -350,7 +350,7 @@ export async function getHistory(
   db: D1Database,
   range: "24h" | "7d",
   nowSec: number,
-  includeProbes = true,
+  includeProbes = false,
   primaryNodeId = "vps",
 ): Promise<Record<string, unknown>> {
   if (range === "7d" && !includeProbes) {
@@ -369,7 +369,6 @@ export async function getHistory(
   }
   const windowSec = range === "7d" ? 7 * 86400 : 24 * 3600;
   const since = nowSec - windowSec;
-  const probeLimit = range === "7d" ? 6500 : 1500;
 
   const vpsQuery = readDb
     .prepare(
@@ -388,6 +387,45 @@ export async function getHistory(
       created_at: number;
     }>();
 
+  if (range === "7d" && includeProbes) {
+    const probeBucketsQuery = readDb
+      .prepare(
+        `SELECT
+           (CAST(checked_at / 3600 AS INTEGER) * 3600) AS bucket_t,
+           target,
+           ROUND(AVG(latency_ms)) AS avg_ms,
+           ROUND(AVG(ok), 4) AS ok_ratio
+         FROM probe_samples
+         WHERE checked_at >= ?
+         GROUP BY bucket_t, target
+         ORDER BY bucket_t ASC, target ASC`,
+      )
+      .bind(since)
+      .all<{ bucket_t: number; target: string; avg_ms: number; ok_ratio: number }>();
+
+    const [vpsRes, probeBucketsRes] = await Promise.all([vpsQuery, probeBucketsQuery]);
+    const vpsRows = [...vpsRes.results].reverse();
+
+    return {
+      range,
+      since,
+      vpsSeries: vpsRows.map((r) => ({
+        t: r.created_at,
+        diskPct: r.disk_pct,
+        memAvailMb: r.mem_avail_mb,
+        memTotalMb: r.mem_total_mb,
+        swapUsedPct: r.swap_used_pct,
+      })),
+      probeSeries: probeBucketsRes.results.map((b) => ({
+        t: b.bucket_t,
+        target: b.target,
+        ok: b.ok_ratio >= 1,
+        okRatio: b.ok_ratio,
+        ms: Math.round(b.avg_ms),
+      })),
+    };
+  }
+
   const probeQuery = includeProbes
     ? readDb
         .prepare(
@@ -395,9 +433,9 @@ export async function getHistory(
            FROM probe_samples
            WHERE checked_at >= ?
            ORDER BY checked_at DESC, id DESC
-           LIMIT ?`,
+           LIMIT 1500`,
         )
-        .bind(since, probeLimit)
+        .bind(since)
         .all<{ target: string; ok: number; latency_ms: number; checked_at: number }>()
     : Promise.resolve({ results: [] as Array<{ target: string; ok: number; latency_ms: number; checked_at: number }> });
 
