@@ -246,7 +246,7 @@ function collectIssues(ov) {
   for (const n of (ov.nodes || []).filter((x) => x.nodeId !== cfg.primaryNodeId)) {
     if (n.stale || (n.ageMinutes != null && n.ageMinutes > THRESHOLDS.staleMin)) {
       covered.add(`${n.nodeId}:heartbeat`);
-      out.push({ t: "warn", text: `${n.nodeId} heartbeat is ${n.ageMinutes}m old`, href: "#endpoints" });
+      out.push({ t: "warn", text: `${n.nodeId} heartbeat is ${fmtAgeMin(n.ageMinutes)}`, href: "#endpoints" });
     } else if (tone(n.status) !== "ok") {
       covered.add(`watchdog:${n.nodeId}`);
       out.push({ t: tone(n.status), text: `${n.nodeId} reports ${n.status}`, href: "#endpoints" });
@@ -266,7 +266,7 @@ function collectIssues(ov) {
     const vpsStart = out.length;
     if (v.stale || (v.ageMinutes != null && v.ageMinutes > THRESHOLDS.staleMin)) {
       covered.add(`${v.nodeId || cfg.primaryNodeId}:heartbeat`);
-      out.push({ t: "warn", text: `Host last reported ${v.ageMinutes}m ago`, href: "#vps" });
+      out.push({ t: "warn", text: `Host last reported ${fmtAgeMin(v.ageMinutes)}`, href: "#vps" });
     }
     if (v.diskPct != null && v.diskPct >= THRESHOLDS.diskWarn) {
       out.push({

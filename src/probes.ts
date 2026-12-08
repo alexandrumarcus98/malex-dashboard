@@ -1,4 +1,4 @@
-import { syncIncidentState } from "./incidents";
+import { syncIncidentStates } from "./incidents";
 import type { ProbeResult, ProbeTarget } from "./types";
 
 export const DEFAULT_PROBE_TARGETS: ProbeTarget[] = [
@@ -134,17 +134,17 @@ export async function runEdgeProbes(
     ),
   );
 
-  await Promise.all(
-    results.map((r) =>
-      syncIncidentState(db, {
-        source: `probe:${r.target}`,
-        isHealthy: r.ok,
-        severity: "critical",
-        title: `${r.label} unreachable or unhealthy`,
-        detail: r.error,
-        nowSec,
-      }),
-    ),
+  await syncIncidentStates(
+    db,
+    results.map((r) => ({
+      source: `probe:${r.target}`,
+      kind: "probe" as const,
+      isHealthy: r.ok,
+      severity: "critical" as const,
+      title: `${r.label} unreachable or unhealthy`,
+      detail: r.error,
+    })),
+    nowSec,
   );
 
   return results;
