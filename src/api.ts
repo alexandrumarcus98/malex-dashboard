@@ -17,6 +17,29 @@ const OVERVIEW_CACHE_TTL_SEC = 60;
 const HISTORY_7D_CACHE_KEY = "history_7d_probes0";
 const HISTORY_7D_CACHE_TTL_SEC = 120;
 
+interface IsolateCacheEntry {
+  value: Record<string, unknown>;
+  updatedAt: number;
+}
+
+const isolateCache = new Map<string, IsolateCacheEntry>();
+
+function readIsolateCache(key: string, nowSec: number, ttlSec: number): Record<string, unknown> | null {
+  const entry = isolateCache.get(key);
+  if (!entry) {
+    return null;
+  }
+  if (nowSec >= entry.updatedAt && nowSec - entry.updatedAt < ttlSec) {
+    return entry.value;
+  }
+  isolateCache.delete(key);
+  return null;
+}
+
+export function clearIsolateCaches(): void {
+  isolateCache.clear();
+}
+
 const DEFAULT_LINKS: DashboardLink[] = [
   { label: "Healthchecks", url: "https://healthchecks.io/projects/" },
   { label: "Cloudflare", url: "https://dash.cloudflare.com" },
@@ -77,6 +100,7 @@ function parseBackupLabels(rawJson?: string): BackupLabels {
 }
 
 export async function invalidateDashboardCaches(db: D1Database): Promise<void> {
+  clearIsolateCaches();
   await invalidateCaches(db, [OVERVIEW_CACHE_KEY, HISTORY_7D_CACHE_KEY, PROBE_STATS_CACHE_KEY]);
 }
 
@@ -133,8 +157,13 @@ function safeJsonParse<T>(raw: string | null, fallback: T): T {
 
 /** Build the dashboard overview response used by the UI. */
 export async function getOverview(env: Env, userEmail: string, nowSec: number): Promise<Record<string, unknown>> {
+  const isolateHit = readIsolateCache(OVERVIEW_CACHE_KEY, nowSec, OVERVIEW_CACHE_TTL_SEC);
+  if (isolateHit) {
+    return { ...isolateHit, userEmail };
+  }
   const cachedOverview = await readCache<Record<string, unknown>>(env.DB, OVERVIEW_CACHE_KEY);
   if (cachedOverview && nowSec >= cachedOverview.updatedAt && nowSec - cachedOverview.updatedAt < OVERVIEW_CACHE_TTL_SEC) {
+    isolateCache.set(OVERVIEW_CACHE_KEY, { value: cachedOverview.value, updatedAt: cachedOverview.updatedAt });
     return { ...cachedOverview.value, userEmail };
   }
 
@@ -302,6 +331,7 @@ export async function getOverview(env: Env, userEmail: string, nowSec: number): 
     incidents,
   };
   await writeCache(env.DB, OVERVIEW_CACHE_KEY, cachedPayload, nowSec);
+  isolateCache.set(OVERVIEW_CACHE_KEY, { value: cachedPayload, updatedAt: nowSec });
   return { ...cachedPayload, userEmail };
 }
 
@@ -314,8 +344,13 @@ export async function getHistory(
   primaryNodeId = "vps",
 ): Promise<Record<string, unknown>> {
   if (range === "7d" && !includeProbes) {
+    const isolateHit = readIsolateCache(HISTORY_7D_CACHE_KEY, nowSec, HISTORY_7D_CACHE_TTL_SEC);
+    if (isolateHit) {
+      return isolateHit;
+    }
     const cachedHist = await readCache<Record<string, unknown>>(db, HISTORY_7D_CACHE_KEY);
     if (cachedHist && nowSec >= cachedHist.updatedAt && nowSec - cachedHist.updatedAt < HISTORY_7D_CACHE_TTL_SEC) {
+      isolateCache.set(HISTORY_7D_CACHE_KEY, { value: cachedHist.value, updatedAt: cachedHist.updatedAt });
       return cachedHist.value;
     }
   }
@@ -377,6 +412,7 @@ export async function getHistory(
   };
   if (range === "7d" && !includeProbes) {
     await writeCache(db, HISTORY_7D_CACHE_KEY, historyPayload, nowSec);
+    isolateCache.set(HISTORY_7D_CACHE_KEY, { value: historyPayload, updatedAt: nowSec });
   }
   return historyPayload;
 }

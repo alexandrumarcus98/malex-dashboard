@@ -1,6 +1,6 @@
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getHistory, getOverview } from "../src/api";
+import { clearIsolateCaches, getHistory, getOverview, invalidateDashboardCaches } from "../src/api";
 import { jsonResponse, timingSafeSecretEqual, verifyIngestAuth, verifyUserAccess } from "../src/auth";
 import { runScheduledTasks, tryAcquireManualCronCooldown } from "../src/cron";
 import { readCache, syncCfAnalytics, writeCache } from "../src/external";
@@ -450,6 +450,7 @@ function makeEnv(db: D1Database, overrides: Partial<Env> = {}): Env {
 }
 
 afterEach(() => {
+  clearIsolateCaches();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -749,6 +750,32 @@ describe("getOverview & getHistory", () => {
     const noProbes = await getHistory(db, "7d", nowSec, false);
     expect(noProbes.probeSeries).toEqual([]);
     expect(executedSql.some((s) => s.includes("probe_samples"))).toBe(false);
+  });
+
+  it("serves warm overview and 7d history from in-isolate cache without D1 reads, merges userEmail per request, and clears on invalidation", async () => {
+    const { db, executedSql } = createMockDb();
+    const env = makeEnv(db);
+
+    const first = await getOverview(env, "alice@example.com", 10_000);
+    expect(first.userEmail).toBe("alice@example.com");
+    expect(executedSql.length).toBeGreaterThan(0);
+
+    executedSql.length = 0;
+    const second = await getOverview(env, "bob@example.com", 10_010);
+    expect(second.userEmail).toBe("bob@example.com");
+    expect(executedSql).toEqual([]);
+
+    const hist1 = await getHistory(db, "7d", 10_000, false);
+    expect(hist1.range).toBe("7d");
+    executedSql.length = 0;
+    const hist2 = await getHistory(db, "7d", 10_020, false);
+    expect(hist2.range).toBe("7d");
+    expect(executedSql).toEqual([]);
+
+    await invalidateDashboardCaches(db);
+    executedSql.length = 0;
+    await getOverview(env, "alice@example.com", 10_030);
+    expect(executedSql.length).toBeGreaterThan(0);
   });
 });
 
