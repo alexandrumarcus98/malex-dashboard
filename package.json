@@ -14,6 +14,7 @@
     "lint": "biome check src tests public scripts azure-probe/src",
     "lint:fix": "biome check --write src tests public scripts azure-probe/src",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote"
   },
@@ -22,7 +23,9 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
+    "@cloudflare/vitest-plugin": "1.10.4",
     "@cloudflare/workers-types": "^5.20261129.1",
+    "@vitest/coverage-istanbul": "5.1.2",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
     "wrangler": "^4.162.0"

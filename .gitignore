@@ -11,5 +11,6 @@ wrangler.jsonc
 .serena/
 node_modules/
 dist/
+coverage/
 *.log
 *.zip
