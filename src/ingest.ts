@@ -45,10 +45,7 @@ function sanitizePorts(input: unknown): PortState[] {
 }
 
 /** Parse allowed ingest node IDs from HEARTBEAT_NODES_JSON plus PRIMARY_NODE_ID when configured. */
-export function parseAllowedNodeIds(
-  heartbeatNodesJson: string | undefined,
-  primaryNodeId: string,
-): Set<string> | null {
+export function parseAllowedNodeIds(heartbeatNodesJson: string | undefined, primaryNodeId: string): Set<string> | null {
   const raw = heartbeatNodesJson?.trim();
   if (!raw) {
     return null;
@@ -108,8 +105,7 @@ export async function handleIngest(
     return { ok: false, error: "Invalid status; expected OK, WARN, or FAIL" };
   }
 
-  const hostname =
-    typeof body.hostname === "string" ? body.hostname.trim().slice(0, 64) || null : null;
+  const hostname = typeof body.hostname === "string" ? body.hostname.trim().slice(0, 64) || null : null;
   const diskPct = finiteOrNull(body.disk_pct, 0, 100);
   const memAvailMb = finiteOrNull(body.mem_avail_mb, 0, 1_048_576);
   const memTotalMb = finiteOrNull(body.mem_total_mb, 0, 1_048_576);
@@ -194,4 +190,3 @@ export async function handleIngest(
   await invalidateDashboardCaches(db);
   return { ok: true, nodeId, status };
 }
-

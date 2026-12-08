@@ -31,7 +31,10 @@ export async function readCache<T>(
 export async function invalidateCaches(db: D1Database, keys: string[]): Promise<void> {
   if (!keys.length) return;
   const placeholders = keys.map(() => "?").join(", ");
-  await db.prepare(`DELETE FROM cache_kv WHERE key IN (${placeholders})`).bind(...keys).run();
+  await db
+    .prepare(`DELETE FROM cache_kv WHERE key IN (${placeholders})`)
+    .bind(...keys)
+    .run();
 }
 
 /** Refresh Healthchecks.io check statuses (read-only API key) and cache into D1. */
@@ -197,4 +200,3 @@ export async function syncCfAnalytics(env: Env, nowSec: number, force = false): 
     );
   }
 }
-

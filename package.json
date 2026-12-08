@@ -11,6 +11,8 @@
     "predeploy": "pnpm build",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
+    "lint": "biome check src tests public scripts azure-probe/src",
+    "lint:fix": "biome check --write src tests public scripts azure-probe/src",
     "test": "vitest run",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote"
@@ -19,6 +21,7 @@
     "jose": "^6.1.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@cloudflare/workers-types": "^5.20261129.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",

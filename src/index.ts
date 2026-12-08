@@ -165,4 +165,3 @@ export default {
     ctx.waitUntil(runScheduledTasks(env, nowSec, false));
   },
 };
-

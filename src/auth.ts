@@ -154,11 +154,7 @@ export async function verifyIngestAuth(
 }
 
 /** Build a non-cacheable JSON response with baseline security headers. */
-export function jsonResponse(
-  body: unknown,
-  status = 200,
-  extraHeaders?: Record<string, string>,
-): Response {
+export function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -177,4 +173,3 @@ export function jsonResponse(
     },
   });
 }
-

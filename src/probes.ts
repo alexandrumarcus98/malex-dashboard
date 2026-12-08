@@ -23,7 +23,7 @@ export function getProbeTargets(rawJson?: string): ProbeTarget[] {
     return cachedProbeTargets.value;
   }
   const compute = (): ProbeTarget[] => {
-    if (!rawJson || !rawJson.trim()) {
+    if (!rawJson?.trim()) {
       return DEFAULT_PROBE_TARGETS;
     }
     try {
@@ -172,4 +172,3 @@ export async function runEdgeProbes(
 
   return results;
 }
-
