@@ -8,7 +8,7 @@
     "node": ">=22 <23"
   },
   "scripts": {
-    "test": "node --check src/probeLogic.js src/functions/probeTimer.js"
+    "test": "node --check src/probeLogic.js && node --check src/functions/probeTimer.js"
   },
   "dependencies": {
     "@azure/functions": "^4.6.0"
