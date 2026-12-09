@@ -19,7 +19,7 @@
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote"
   },
   "dependencies": {
-    "jose": "^6.1.0"
+    "jose": "^6.3.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
